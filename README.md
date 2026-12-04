@@ -22,18 +22,25 @@ virtual machine or Docker involved: you unzip a folder and start `Klipper.exe`.
 - **Portable.** Python 3.13 and all packages are inside the folder, so nothing
   gets installed and no internet is needed. The folder can live on any drive
   or a USB stick.
-- **No console windows.** Klipper and Moonraker run in the background.
-  Closing the Fluidd window does not stop a print.
+- **No console windows.** Klipper and Moonraker run in the background and
+  stop when you close the Fluidd window. If a print is running, it asks
+  first, and the print can continue in the background.
+- **Or with a tray icon** (the `-tray` archive): Klipper keeps running until
+  you click *Exit* in the icon's menu. See below.
 - **Print from any folder.** Drop a `.gcode` file on `Klipper Print.exe`.
 - **Linux configs work without edits.** See below.
 - **The PC does not go to sleep** while a print is running or the printer is
   active.
+- **Printer switched off and on:** Klipper reconnects by itself when the
+  board is back, also when Klipper was started while the printer was off.
 - **Slicer upload.** OrcaSlicer and PrusaSlicer can send files with
   host type *Octo/Klipper* (OctoPrint-compatible API).
 
 ## Tested on
 
 - Portable version on Windows 10 22H2, BTT SKR Pico (RP2040), real prints.
+- Windows 8.1 (an old laptop): Klipper and Moonraker run. See the notes
+  for Windows 8.1 below.
 - Other boards and setups: please report how it works.
 
 ## Requirements
@@ -45,11 +52,30 @@ virtual machine or Docker involved: you unzip a folder and start `Klipper.exe`.
 - Microsoft Edge (preinstalled) or Google Chrome for the app window.
   Any browser works at `http://127.0.0.1:7125`.
 
+### Windows 8.1
+
+Windows 8.1 works too. It needs three extra things:
+
+- **The Universal C Runtime** that Python needs: Windows update KB2999226,
+  or the *Visual C++ Redistributable 2015-2022 (x64)* from Microsoft.
+  `Klipper.exe` tells you if it is missing.
+- **A USB serial driver for the board.** Windows 8.1 has no built-in driver
+  for Klipper's USB serial port. Install the **USB Serial (CDC)** driver for
+  the board with [Zadig](https://zadig.akeo.ie): *Options → List All
+  Devices*, pick the board, choose *USB Serial (CDC)*, then *Install
+  Driver*. If the board is plugged in without a driver, Fluidd says so.
+- **A browser other than Internet Explorer.** The last Chrome, Edge and Opera
+  for Windows 8.1 (version 109) and Firefox ESR 115 work: the package adds
+  the few newer browser functions that Fluidd needs. Internet Explorer
+  can't run Fluidd. Without Edge or Chrome, Fluidd opens as a tab in the
+  default browser. Klipper then stops when that whole browser window is
+  closed, not when only the tab is closed.
+
 ## Quick start
 
-1. Download `klipper-windows-<version>.zip` from
-   [Releases](../../releases). Unzip the **whole** archive, for example to
-   `D:\klipper-windows`.
+1. Download `klipper-windows-<version>.zip` (or `-tray.zip`, see below)
+   from [Releases](../../releases). Unzip the **whole** archive, for example
+   to `D:\klipper-windows`.
 2. Power on the printer and start **`Klipper.exe`**.
    - SmartScreen may say "Windows protected your PC" because the small exe
      files are not signed. Click *More info*, then *Run anyway*.
@@ -63,12 +89,35 @@ virtual machine or Docker involved: you unzip a folder and start `Klipper.exe`.
 
 | Program | What it does |
 |---|---|
-| `Klipper.exe` | Starts Klipper and Moonraker in the background and opens Fluidd. If Fluidd is already open, it brings that window to the front. |
+| `Klipper.exe` | Starts Klipper and Moonraker in the background and opens Fluidd. If Fluidd is already open, it brings that window to the front. Closing the Fluidd window stops Klipper and Moonraker (during a print it asks first). |
 | `Klipper Print.exe` | Prints a G-code file from any folder. Drag the file onto it, or start it and pick the file. It shows the slicer time and filament and asks for confirmation. Then it copies the file to the printer, starts the print and opens Fluidd. |
 | `Klipper Stop.exe` | Stops everything. If a print is running it asks first, then turns off the heaters, fan and motors. |
 
 To make desktop shortcuts: right-click the exe, then *Send to* → *Desktop
 (create shortcut)*. You can drop files on the shortcut too.
+
+### Tray icon version (`-tray`)
+
+Everything is the same, but a Klipper icon appears next to the clock
+(Windows may put it under the "hidden icons" arrow; you can drag it onto the
+taskbar). Closing the Fluidd window does not stop anything: Klipper and
+Moonraker keep running until you click *Exit*.
+
+- Hover over the icon: printer state and print progress.
+- Click: open Fluidd.
+- Right-click: menu.
+  - *Open Fluidd*, *Print a file...*, *printer_data folder*.
+  - *Restart Klipper and Moonraker*. If the board is in shutdown, it also
+    does a FIRMWARE_RESTART after the restart.
+  - *Stop when the Fluidd window is closed*: a check mark gives you the
+    behaviour of the standard version. The choice is saved in
+    `printer_data\launcher_settings.json`.
+  - *Exit (stop Klipper)*: stops everything. If a print is running, it asks
+    first.
+- Notifications: print finished, print stopped, shutdown, printer back
+  online.
+
+`Klipper Stop.exe` also stops everything and removes the icon.
 
 ## Using a printer.cfg from Linux (and back)
 
@@ -136,9 +185,10 @@ Unzip the new version over the old folder and replace the files. Your
 
 | Part | Change for Windows |
 |---|---|
-| Klipper | The serial I/O and event loop in `klippy/chelper` use Win32 overlapped I/O and a 1 ms poll timer instead of `epoll`. The C helper is cross-compiled with MinGW-w64 to `c_helper.dll`. The API socket is TCP `127.0.0.1:7126` instead of a unix socket. `klippy/wincompat.py` holds the Linux config compatibility, and `extras/windows_sleep.py` blocks system sleep while the printer is active. |
+| Klipper | The serial I/O and event loop in `klippy/chelper` use Win32 overlapped I/O and a 1 ms poll timer instead of `epoll`. The C helper is cross-compiled with MinGW-w64 to `c_helper.dll`. The API socket is TCP `127.0.0.1:7126` instead of a unix socket. `klippy/wincompat.py` holds the Linux config compatibility, `extras/windows_sleep.py` blocks system sleep while the printer is active, and `extras/windows_reconnect.py` reconnects when the printer is switched on again. |
 | Moonraker | asyncio Proactor loop, TCP connection to Klipper, a polling file watcher instead of inotify, PyNaCl instead of libnacl, a pure-Python multipart parser, and Windows system info. It also serves Fluidd from `web_root`. |
-| Launcher | `windows/klipper_launcher.py` starts and stops the hidden processes, prepares `printer_data` and handles printing. The three exe files are tiny C programs (`windows/stub`) that start it with the bundled Python. |
+| Launcher | `windows/klipper_launcher.py` starts and stops the hidden processes, prepares `printer_data`, handles printing and the tray icon, and stops everything when the Fluidd window is closed. The `-tray` version is switched on by `windows/defaults.json`. The three exe files are tiny C programs (`windows/stub`) that start it with the bundled Python. |
+| Fluidd | Unchanged v1.38.1, plus `windows-polyfills.js` (`windows/fluidd`): a few newer browser functions for the older browsers of Windows 7/8.1. |
 
 The changes are kept as patches against pinned upstream commits in
 `patches/`.
@@ -154,7 +204,8 @@ scripts/build_release.sh 0.1.0
 This clones Klipper and Moonraker at the pinned commits, applies the
 patches, builds `c_helper.dll` and the exe files, downloads Fluidd,
 fluidd-config and portable Python from NuGet, installs the Python packages
-and writes `dist/klipper-windows-0.1.0.zip`.
+and writes `dist/klipper-windows-0.1.0.zip` and
+`dist/klipper-windows-0.1.0-tray.zip`.
 
 ## License
 

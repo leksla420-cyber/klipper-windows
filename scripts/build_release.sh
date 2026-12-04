@@ -61,6 +61,8 @@ echo "== Fluidd $FLUIDD_VERSION and fluidd-config"
 curl -sSfL -o "$WORK/fluidd.zip" \
   "https://github.com/fluidd-core/fluidd/releases/download/$FLUIDD_VERSION/fluidd.zip"
 mkdir -p "$PKG/fluidd"; unzip -q "$WORK/fluidd.zip" -d "$PKG/fluidd"
+# Polyfills for older browsers (Windows 7/8.1: Chromium 109, Firefox ESR 115)
+python3 "$REPO/windows/patch_fluidd.py" "$PKG/fluidd" "$REPO/windows/fluidd/windows-polyfills.js"
 checkout $FLUIDD_CONFIG_URL $FLUIDD_CONFIG_COMMIT "$WORK/src/fluidd-config"
 mkdir -p "$PKG/fluidd-config"
 cp "$WORK/src/fluidd-config/"{fluidd.cfg,client.cfg,LICENSE,README.md} "$PKG/fluidd-config/"
@@ -79,6 +81,10 @@ $PIP install -q --disable-pip-version-check --target "$PKG/python/Lib/site-packa
   --only-binary=:all: --no-compile -r "$WORK/requirements.txt"
 rm -rf "$PKG/python/Lib/site-packages/bin" "$PKG/python/Lib/site-packages/include"
 
+echo "== Precompile the Python files (faster first start on slow PCs)"
+python3 -m compileall -q -j 0 --invalidation-mode checked-hash \
+  "$PKG/python/Lib" "$PKG/klipper/klippy" "$PKG/moonraker/moonraker" > /dev/null || true
+
 echo "== Launcher and programs"
 mkdir -p "$PKG/windows" "$PKG/tools"
 cp -a "$REPO/windows/." "$PKG/windows/"
@@ -88,7 +94,8 @@ printf '@echo off\r\nrem G-code console for debugging (Klipper must be running)\
 cp "$REPO/README.md" "$REPO/README.ru.md" "$REPO/LICENSE" "$PKG/"
 
 echo "== Zip"
-cd "$WORK" && python3 - "$DIST/klipper-windows-$VERSION.zip" <<'PY'
+make_zip() {
+cd "$WORK" && python3 - "$1" <<'PY'
 import os, sys, zipfile
 with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     for root, dirs, files in os.walk("klipper-windows"):
@@ -97,3 +104,10 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED, compresslevel=9) as
             z.write(os.path.join(root, f))
 print(sys.argv[1], os.path.getsize(sys.argv[1]), "bytes")
 PY
+}
+# Standard version: Klipper stops when the Fluidd window is closed
+rm -f "$PKG/windows/defaults.json"
+make_zip "$DIST/klipper-windows-$VERSION.zip"
+# Tray version: icon next to the clock, Klipper stops only with "Exit"
+printf '{\n  "tray": true,\n  "stop_on_window_close": false\n}\n' > "$PKG/windows/defaults.json"
+make_zip "$DIST/klipper-windows-$VERSION-tray.zip"

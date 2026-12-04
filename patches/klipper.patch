@@ -750,6 +750,101 @@ index 01489ebe..c7a40135 100644
                      size = os.path.getsize(full_path)
                      flist.append((r_path, size))
              return sorted(flist, key=lambda f: f[0].lower())
+diff --git a/klippy/extras/windows_reconnect.py b/klippy/extras/windows_reconnect.py
+new file mode 100644
+index 00000000..2426d6ae
+--- /dev/null
++++ b/klippy/extras/windows_reconnect.py
+@@ -0,0 +1,89 @@
++# Windows: reconnect by itself when the printer board comes back
++#
++# Copyright (C) 2026  The Klipper for Windows contributors
++#
++# This file may be distributed under the terms of the GNU GPLv3 license.
++#
++# Loaded automatically by klippy.py on Windows.  A PC usually stays on
++# while the printer is switched off and on, so:
++#  - "Lost communication with MCU" (printer switched off / USB unplugged):
++#    once the board is gone and then back, FIRMWARE_RESTART is issued
++#  - "Unable to connect" (Klipper started while the printer was off):
++#    FIRMWARE_RESTART as soon as the board is there
++# A communication error with the board still connected is left alone, so
++# its message stays visible.
++import logging
++
++CHECK_TIME = 2.
++
++class WindowsReconnect:
++    def __init__(self, config):
++        self.printer = config.get_printer()
++        self.reactor = self.printer.get_reactor()
++        self.ports = []
++        for mcfg in config.get_prefix_sections('mcu'):
++            name = mcfg.get_name()
++            mcu_name = 'mcu' if name == 'mcu' else name.split(None, 1)[1]
++            serial = mcfg.get('serial', None)
++            if serial and not serial.startswith('/tmp/'):
++                self.ports.append((mcu_name.strip(), serial.strip()))
++        self.board_gone = False
++        self.restarting = False
++        if self.ports:
++            self.reactor.register_timer(self._check_event,
++                                        self.reactor.monotonic() + 5.)
++    def _port_present(self, mcu_name, port):
++        import serial
++        from serial.tools import list_ports
++        import wincompat
++        if port.startswith('/dev/'):
++            try:
++                wincompat.find_port(port, mcu_name, list_ports.comports)
++                return True
++            except ValueError:
++                return False
++        for p in list_ports.comports():
++            if p.device.upper() == port.upper():
++                return True
++        # Ports that list_ports does not show: try to open it
++        try:
++            serial.Serial(port).close()
++            return True
++        except (OSError, IOError, serial.SerialException):
++            return False
++    def _boards_present(self):
++        try:
++            return all(self._port_present(n, p) for n, p in self.ports)
++        except Exception:
++            logging.exception("windows_reconnect: port check")
++            return False
++    def _restart(self, why):
++        self.restarting = True
++        logging.info("Windows: %s - FIRMWARE_RESTART", why)
++        try:
++            gcode = self.printer.lookup_object('gcode')
++            gcode.respond_info("Windows: %s - FIRMWARE_RESTART" % (why,))
++        except Exception:
++            pass
++        self.printer.request_exit('firmware_restart')
++    def _check_event(self, eventtime):
++        if self.restarting:
++            return self.reactor.NEVER
++        msg, state = self.printer.get_state_message()
++        lost = (state == 'shutdown'
++                and msg.startswith("Lost communication with MCU"))
++        no_connect = state == 'error' and "Unable to connect" in msg
++        if not (lost or no_connect):
++            self.board_gone = False
++            return eventtime + CHECK_TIME
++        present = self._boards_present()
++        if no_connect and present:
++            self._restart("printer board found")
++        elif lost and not present:
++            self.board_gone = True
++        elif lost and self.board_gone:
++            self._restart("printer board is back")
++        return eventtime + CHECK_TIME
++
++def load_config(config):
++    return WindowsReconnect(config)
 diff --git a/klippy/extras/windows_sleep.py b/klippy/extras/windows_sleep.py
 new file mode 100644
 index 00000000..295eaeac
@@ -860,16 +955,18 @@ index f18bde12..81550593 100644
              self.fd_handle = self.reactor.register_fd(self.fd,
                                                        self._process_data)
 diff --git a/klippy/klippy.py b/klippy/klippy.py
-index bead2046..f4f91508 100644
+index bead2046..a3cc6eaa 100644
 --- a/klippy/klippy.py
 +++ b/klippy/klippy.py
-@@ -123,6 +123,9 @@ class Printer:
+@@ -123,6 +123,11 @@ class Printer:
              self.load_object(config, section_config.get_name(), None)
          for m in [toolhead]:
              m.add_printer_objects(config)
 +        if util.IS_WINDOWS:
 +            # Keep the PC from sleeping while the printer is active
 +            self.load_object(config, 'windows_sleep')
++            # Reconnect when the printer is switched off and on again
++            self.load_object(config, 'windows_reconnect')
          # Validate that there are no undefined parameters in the config file
          pconfig.check_unused_options(config)
      def _connect(self, eventtime):
@@ -1012,7 +1109,7 @@ index 3ba351b6..ceda8356 100644
 +if os.name == 'nt':
 +    Reactor = WinSelectReactor
 diff --git a/klippy/serialhdl.py b/klippy/serialhdl.py
-index adc59163..86aaacf7 100644
+index adc59163..3d62fa73 100644
 --- a/klippy/serialhdl.py
 +++ b/klippy/serialhdl.py
 @@ -11,6 +11,31 @@ import msgproto, chelper, util
@@ -1047,7 +1144,44 @@ index adc59163..86aaacf7 100644
  class SerialReader:
      def __init__(self, reactor, mcu_name=""):
          self.reactor = reactor
-@@ -87,7 +112,7 @@ class SerialReader:
+@@ -43,10 +68,14 @@ class SerialReader:
+         name_short = ("serialhdl %s" % (self.mcu_name))[:15]
+         self.ffi_lib.set_thread_name(name_short.encode('utf-8'))
+         response = self.ffi_main.new('struct pull_queue_message *')
++        sq = self.serialqueue
+         while 1:
+-            self.ffi_lib.serialqueue_pull(self.serialqueue, response)
++            self.ffi_lib.serialqueue_pull(sq, response)
+             count = response.len
+             if count < 0:
++                if os.name == 'nt':
++                    self.reactor.register_async_callback(
++                        (lambda e: self._release_lost_port(sq)))
+                 break
+             if response.notify_id:
+                 params = {'#sent_time': response.sent_time,
+@@ -65,6 +94,20 @@ class SerialReader:
+             except:
+                 logging.exception("%sException in serial callback",
+                                   self.warn_prefix)
++    def _release_lost_port(self, sq):
++        # Windows: the background thread stopped because the port failed
++        # (board unplugged or switched off).  Close the port right away -
++        # while a handle to the old port stays open, Windows can't bring
++        # the board back when it is switched on again.
++        if self.serialqueue is not sq or self.serial_dev is None:
++            return
++        logging.info("%sSerial port lost - closing it", self.warn_prefix)
++        try:
++            self.serial_dev.close()
++        except Exception:
++            logging.exception("%sError closing the lost serial port",
++                              self.warn_prefix)
++        self.serial_dev = None
+     def _error(self, msg, *params):
+         raise error(self.warn_prefix + (msg % params))
+     def _get_identify_data(self, eventtime):
+@@ -87,7 +130,7 @@ class SerialReader:
      def _start_session(self, serial_dev, serial_fd_type=b'u', client_id=0):
          self.serial_dev = serial_dev
          self.serialqueue = self.ffi_main.gc(
@@ -1056,7 +1190,7 @@ index adc59163..86aaacf7 100644
                                             serial_fd_type, client_id,
                                             self.sq_name),
              self.ffi_lib.serialqueue_free)
-@@ -118,6 +143,9 @@ class SerialReader:
+@@ -118,6 +161,9 @@ class SerialReader:
                  self.serialqueue, receive_window)
          return True
      def connect_canbus(self, canbus_uuid, canbus_nodeid, canbus_iface="can0"):
@@ -1066,7 +1200,7 @@ index adc59163..86aaacf7 100644
          import can # XXX
          txid = canbus_nodeid * 2 + 256
          filters = [{"can_id": txid+1, "can_mask": 0x7ff, "extended": False}]
-@@ -187,18 +215,26 @@ class SerialReader:
+@@ -187,18 +233,26 @@ class SerialReader:
          # Initial connection
          logging.info("%sStarting serial connect", self.warn_prefix)
          start_time = self.reactor.monotonic()
@@ -1094,7 +1228,7 @@ index adc59163..86aaacf7 100644
                  self.reactor.pause(self.reactor.monotonic() + 5.)
                  continue
              stk500v2_leave(serial_dev, self.reactor)
-@@ -209,8 +245,8 @@ class SerialReader:
+@@ -209,8 +263,8 @@ class SerialReader:
          self.serial_dev = debugoutput
          self.msgparser.process_identify(dictionary, decompress=False)
          self.serialqueue = self.ffi_main.gc(
@@ -1105,7 +1239,7 @@ index adc59163..86aaacf7 100644
              self.ffi_lib.serialqueue_free)
      def set_clock_est(self, freq, conv_time, conv_clock):
          self.ffi_lib.serialqueue_set_clock_est(
-@@ -357,7 +393,8 @@ class SerialRetryCommand:
+@@ -357,7 +411,8 @@ class SerialRetryCommand:
  # Attempt to place an AVR stk500v2 style programmer into normal mode
  def stk500v2_leave(ser, reactor):
      logging.debug("Starting stk500v2 leave programmer sequence")
@@ -1300,10 +1434,10 @@ index 97d17cd2..de397d22 100644
              response[sa] = start_args.get(sa)
 diff --git a/klippy/wincompat.py b/klippy/wincompat.py
 new file mode 100644
-index 00000000..e517ff7d
+index 00000000..9afb3522
 --- /dev/null
 +++ b/klippy/wincompat.py
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,273 @@
 +# Windows: use printer.cfg files written for Klipper on Linux without edits
 +#
 +# Copyright (C) 2026  The Klipper for Windows contributors
@@ -1443,6 +1577,83 @@ index 00000000..e517ff7d
 +USB_UART_VIDS = [0x1a86, 0x0403, 0x10c4, 0x067b]   # CH34x FTDI CP210x PL2303
 +assigned_ports = {}
 +
++def present_usb_devices():
++    # (hardware id, description) of the USB devices that are plugged in,
++    # from the Windows SetupAPI - also those without a driver
++    import ctypes
++    from ctypes import wintypes
++    setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
++    class SP_DEVINFO_DATA(ctypes.Structure):
++        _fields_ = [("cbSize", wintypes.DWORD), ("ClassGuid", ctypes.c_byte * 16),
++                    ("DevInst", wintypes.DWORD), ("Reserved", ctypes.c_void_p)]
++    setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
++    setupapi.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
++                                              wintypes.HWND, wintypes.DWORD]
++    setupapi.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wintypes.DWORD,
++                                               ctypes.POINTER(SP_DEVINFO_DATA)]
++    setupapi.SetupDiGetDeviceRegistryPropertyW.argtypes = [
++        ctypes.c_void_p, ctypes.POINTER(SP_DEVINFO_DATA), wintypes.DWORD,
++        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, wintypes.DWORD,
++        ctypes.POINTER(wintypes.DWORD)]
++    setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
++    DIGCF_PRESENT, DIGCF_ALLCLASSES = 0x2, 0x4
++    SPDRP_DEVICEDESC, SPDRP_HARDWAREID, SPDRP_FRIENDLYNAME = 0x0, 0x1, 0xc
++    hdev = setupapi.SetupDiGetClassDevsW(None, "USB", None,
++                                         DIGCF_PRESENT | DIGCF_ALLCLASSES)
++    if not hdev or hdev == ctypes.c_void_p(-1).value:
++        return []
++    def prop(info, which):
++        buf = ctypes.create_unicode_buffer(1024)
++        if not setupapi.SetupDiGetDeviceRegistryPropertyW(
++                hdev, ctypes.byref(info), which, None, buf,
++                ctypes.sizeof(buf), None):
++            return ""
++        return buf[:].split("\0\0")[0].replace("\0", " ").strip()
++    devices = []
++    try:
++        index = 0
++        while True:
++            info = SP_DEVINFO_DATA()
++            info.cbSize = ctypes.sizeof(SP_DEVINFO_DATA)
++            if not setupapi.SetupDiEnumDeviceInfo(hdev, index,
++                                                  ctypes.byref(info)):
++                break
++            index += 1
++            desc = (prop(info, SPDRP_FRIENDLYNAME)
++                    or prop(info, SPDRP_DEVICEDESC))
++            devices.append((prop(info, SPDRP_HARDWAREID).upper(), desc))
++    finally:
++        setupapi.SetupDiDestroyDeviceInfoList(hdev)
++    return devices
++
++def _usb_id(vid, pid=None):
++    if pid is None:
++        return "VID_%04X&" % (vid,)
++    return "VID_%04X&PID_%04X" % (vid, pid)
++
++def driverless_boards(ports, list_devices=present_usb_devices):
++    # Klipper boards / USB-UART adapters that are plugged in but have no
++    # COM port: no serial driver (Windows 8.1 and older have no driver for
++    # USB CDC devices like Klipper boards)
++    try:
++        devices = list_devices()
++    except Exception:
++        logging.exception("Windows: listing USB devices")
++        return []
++    with_port = set()
++    for p in ports:
++        if p.vid is not None and p.pid is not None:
++            with_port.add(_usb_id(p.vid, p.pid))
++    ids = ([_usb_id(v, p) for v, p in KLIPPER_USB_IDS]
++           + [_usb_id(v) for v in USB_UART_VIDS])
++    found = []
++    for hwid, desc in devices:
++        for i in ids:
++            if i in hwid and not any(w in hwid for w in with_port):
++                found.append("%s (%s)" % (desc or "?", hwid.split()[0]))
++                break
++    return found
++
 +def _describe(ports):
 +    return ", ".join(["%s (%s, serial number %s)"
 +                      % (p.device, p.description, p.serial_number)
@@ -1486,6 +1697,14 @@ index 00000000..e517ff7d
 +                     cands[0].description, serialport)
 +        return cands[0].device
 +    if not cands:
++        nodriver = driverless_boards(ports)
++        if nodriver:
++            raise ValueError(
++                "the board is connected but Windows has no serial driver"
++                " for it: %s. On Windows 8.1 and older install the 'USB"
++                " Serial (CDC)' driver for it with Zadig"
++                " (https://zadig.akeo.ie), then FIRMWARE_RESTART"
++                % (", ".join(nodriver),))
 +        raise ValueError("no USB board found for %s - is the printer"
 +                         " connected and powered on? (ports found: %s)"
 +                         % (serialport, _describe(ports)))

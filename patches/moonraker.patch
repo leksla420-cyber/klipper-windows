@@ -658,7 +658,7 @@ index 09c1c7b..d25abdf 100644
          await self._exec_sudo_command(cmd)
  
 diff --git a/moonraker/components/proc_stats.py b/moonraker/components/proc_stats.py
-index b3aa706..260b43c 100644
+index b3aa706..c5b00b0 100644
 --- a/moonraker/components/proc_stats.py
 +++ b/moonraker/components/proc_stats.py
 @@ -6,8 +6,12 @@
@@ -706,7 +706,7 @@ index b3aa706..260b43c 100644
          mem, units = self._get_memory_usage()
          temp = self._get_cpu_temperature()
          net_stats = self._get_net_stats()
-@@ -224,6 +236,80 @@ class ProcStats:
+@@ -224,6 +236,87 @@ class ProcStats:
          self._update_system_memory()
          return temp, mem, units, net_stats
  
@@ -745,11 +745,18 @@ index b3aa706..260b43c 100644
 +        mem: Optional[int] = None
 +        units: Optional[str] = None
 +        try:
++            # Full 64-bit handle types: without them the pseudo handle of
++            # GetCurrentProcess() is cut to 32 bits and the call fails
++            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
++            get_pmi = ctypes.windll.psapi.GetProcessMemoryInfo
++            get_pmi.argtypes = [wintypes.HANDLE,
++                                ctypes.POINTER(ProcMemCounters),
++                                wintypes.DWORD]
++            get_pmi.restype = wintypes.BOOL
 +            pmc = ProcMemCounters()
 +            pmc.cb = ctypes.sizeof(pmc)
-+            if ctypes.windll.psapi.GetProcessMemoryInfo(
-+                kernel32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb
-+            ):
++            if get_pmi(kernel32.GetCurrentProcess(), ctypes.byref(pmc),
++                       pmc.cb):
 +                mem, units = pmc.WorkingSetSize // 1024, "kB"
 +        except Exception:
 +            pass

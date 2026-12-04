@@ -90,6 +90,7 @@ CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 CREATE_NO_WINDOW = 0x08000000
 
 log = logging.getLogger("launcher")
+UI_CONSOLE = False   # set by main(): messages to the console, not dialogs
 
 
 ######################################################################
@@ -825,13 +826,14 @@ def cmd_print(ui, args, files):
     rc, started = ensure_running(ui)
     if rc:
         return rc
+    start_tray()
     state, msg = wait_klipper_ready(60. if started else 20.)
     log.info("klipper state before print: %s %s", state, msg)
     if state != "ready":
         if not in_gcodes:
             moonraker_upload(path, False)
         if "--no-ui" not in args:
-            open_fluidd()
+            open_fluidd(new_window="Moonraker" in started)
         ui.error(L("Принтер не готов, печать не запущена.\n\n%s\n\nФайл"
                    " уже в списке Fluidd. Если принтер был выключен: включи"
                    " его, нажми во Fluidd FIRMWARE RESTART и запусти печать"
@@ -856,7 +858,7 @@ def cmd_print(ui, args, files):
         if not same_path(os.path.join(GCODE_DIR, name), path):
             moonraker_upload(path, False)
         if "--no-ui" not in args:
-            open_fluidd()
+            open_fluidd(new_window="Moonraker" in started)
         return 0
     if in_gcodes:
         # Already in the printer folder: just start it
@@ -871,7 +873,7 @@ def cmd_print(ui, args, files):
     else:
         result = moonraker_upload(path, True)
     if "--no-ui" not in args:
-        open_fluidd()
+        open_fluidd(new_window="Moonraker" in started)
     if not result.get("print_started"):
         ui.error(L("Файл загружен, но печать не запустилась.\nПосмотри"
                    " состояние во Fluidd.", "The file was uploaded but the"
@@ -880,6 +882,69 @@ def cmd_print(ui, args, files):
     if ui.console:
         print(L("Печать запущена: %s", "Print started: %s") % (name,))
     return 0
+
+
+######################################################################
+# Settings
+######################################################################
+
+# windows/defaults.json (set by the build: tray version or not) and the
+# user's choices in printer_data/launcher_settings.json
+SETTINGS_FILE = DATA_DIR / "launcher_settings.json"
+
+def load_settings():
+    settings = {"tray": False, "stop_on_window_close": True}
+    for path in [WIN_DIR / "defaults.json", SETTINGS_FILE]:
+        try:
+            settings.update(json.loads(read_text(path)))
+        except (OSError, ValueError):
+            pass
+    return settings
+
+def save_setting(name, value):
+    user = {}
+    try:
+        user = json.loads(read_text(SETTINGS_FILE))
+    except (OSError, ValueError):
+        pass
+    user[name] = value
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    write_text(SETTINGS_FILE, json.dumps(user, indent=2) + "\n")
+
+def run_launcher(*args):
+    # Start another launcher command in the background (no window)
+    cmd = ([str(venv_python(gui=True))] + python_cmd()[1:]
+           + [str(Path(__file__).resolve())] + list(args))
+    for flags in [CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+                  CREATE_NEW_PROCESS_GROUP]:
+        try:
+            subprocess.Popen(cmd, cwd=str(PKG_DIR), close_fds=True,
+                             stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=flags)
+            return
+        except OSError:
+            pass
+    log.error("unable to start launcher %s", args)
+
+def running_print():
+    # File name of the print in progress on a working printer, else None
+    # (after a shutdown the print is over anyway - no need to ask)
+    if not klipper_port_open():
+        return None
+    try:
+        res = klipper_request("objects/query", {"objects": {
+            "webhooks": ["state"], "print_stats": ["state", "filename"]}},
+            timeout=3.)
+        status = res["status"]
+    except Exception:
+        return None
+    if status.get("webhooks", {}).get("state") != "ready":
+        return None
+    ps = status.get("print_stats", {})
+    if ps.get("state") in ("printing", "paused"):
+        return ps.get("filename") or "?"
+    return None
 
 
 ######################################################################
@@ -921,7 +986,7 @@ def start_moonraker():
     return spawn("moonraker", args, "moonraker_console.log")
 
 def find_browser():
-    names = ["msedge.exe", "chrome.exe"]
+    names = ["msedge.exe", "chrome.exe", "brave.exe", "vivaldi.exe"]
     if IS_WINDOWS:
         import winreg
         for exe in names:
@@ -939,7 +1004,9 @@ def find_browser():
         if not base:
             continue
         for rel in ["Microsoft\\Edge\\Application\\msedge.exe",
-                    "Google\\Chrome\\Application\\chrome.exe"]:
+                    "Google\\Chrome\\Application\\chrome.exe",
+                    "BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+                    "Vivaldi\\Application\\vivaldi.exe"]:
             path = os.path.join(base, rel)
             if os.path.isfile(path):
                 return path
@@ -966,7 +1033,8 @@ def find_fluidd_window():
         cls = ctypes.create_unicode_buffer(256)
         user32.GetClassNameW(hwnd, cls, 256)
         if "fluidd" in title.value.lower() \
-           and cls.value.startswith("Chrome_WidgetWin"):
+           and (cls.value.startswith("Chrome_WidgetWin")
+                or cls.value == "MozillaWindowClass"):
             found.append(hwnd)
             return False
         return True
@@ -983,8 +1051,32 @@ def focus_window(hwnd):
         user32.ShowWindow(hwnd, 9)   # SW_RESTORE
     user32.SetForegroundWindow(hwnd)
 
-def open_fluidd():
-    hwnd = find_fluidd_window()
+def start_watcher():
+    # Background process that stops Klipper and Moonraker when the Fluidd
+    # window is closed (see cmd_watch) - if that is switched on
+    if IS_WINDOWS and load_settings()["stop_on_window_close"]:
+        run_launcher("watch")
+
+def default_browser_is_ie():
+    # Windows 8.1 and older: Internet Explorer can't run Fluidd
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            "Software\\Microsoft\\Windows\\Shell\\Associations"
+                            "\\UrlAssociations\\http\\UserChoice") as key:
+            progid = str(winreg.QueryValueEx(key, "ProgId")[0])
+    except OSError:
+        progid = ""
+    log.info("default browser: %r", progid)
+    if progid:
+        return progid.upper().startswith("IE.")
+    return sys.getwindowsversion().major < 10
+
+def open_fluidd(new_window=False):
+    # new_window: Moonraker was just started, an old Fluidd page would
+    # still show "no connection" - open a fresh one instead
+    start_watcher()
+    hwnd = None if new_window else find_fluidd_window()
     if hwnd:
         log.info("Fluidd window already open, bringing it to the front")
         focus_window(hwnd)
@@ -1012,6 +1104,14 @@ def open_fluidd():
     log.info("opening UI in the default browser")
     if IS_WINDOWS:
         os.startfile(UI_URL)
+        if default_browser_is_ie():
+            UserInterface(UI_CONSOLE, False).info(L(
+                "Fluidd не работает в Internet Explorer.\n\nОткрой %s в"
+                " Chrome, Opera или Firefox (или установи один из них), либо"
+                " с телефона: http://<IP компьютера>:%d",
+                "Fluidd does not work in Internet Explorer.\n\nOpen %s in"
+                " Chrome, Opera or Firefox (or install one), or from a phone:"
+                " http://<PC IP address>:%d") % (UI_URL, MOONRAKER_PORT))
     else:
         import webbrowser
         webbrowser.open(UI_URL)
@@ -1097,8 +1197,9 @@ def cmd_start(ui, args):
     rc, started = ensure_running(ui)
     if rc:
         return rc
+    start_tray()
     if "--no-ui" not in args:
-        open_fluidd()
+        open_fluidd(new_window="Moonraker" in started)
     if ui.console:
         print(L("Запущено: %s. Fluidd: %s", "Started: %s. Fluidd: %s")
               % (", ".join(started) or L("ничего (всё уже работало)",
@@ -1119,22 +1220,20 @@ def cmd_stop(ui, args):
     k_up = klipper_port_open()
     m_up = moonraker_info(timeout=1.) is not None
     if not (k_pid or m_pid or k_up or m_up):
-        ui.info(L("Klipper и Moonraker не запущены.",
-                  "Klipper and Moonraker are not running."))
+        if "--keep-tray" not in args:
+            signal_tray_quit()
+        if "--quiet" not in args:
+            ui.info(L("Klipper и Moonraker не запущены.",
+                      "Klipper and Moonraker are not running."))
         return 0
     safe = False
     if k_up:
-        try:
-            res = klipper_request("objects/query", {"objects": {
-                "print_stats": ["state", "filename"]}}, timeout=3.)
-            ps = res["status"]["print_stats"]
-        except Exception:
-            ps = {}
-        if ps.get("state") in ("printing", "paused"):
+        filename = running_print()
+        if filename is not None:
             if not ui.ask(L("Сейчас идёт печать: %s\n\nОтменить печать и"
                             " остановить Klipper?", "A print is running: %s"
                             "\n\nCancel the print and stop Klipper?")
-                          % (ps.get("filename"),)):
+                          % (filename,)):
                 return 1
             if not klipper_gcode("CANCEL_PRINT", timeout=60.):
                 klipper_gcode("SDCARD_RESET_FILE")
@@ -1172,8 +1271,87 @@ def cmd_stop(ui, args):
     if safe:
         msg += L("\nНагреватели и моторы выключены.",
                  "\nHeaters and motors are off.")
-    ui.info(msg)
+    if "--keep-tray" not in args:
+        signal_tray_quit()
+    if "--quiet" not in args:
+        ui.info(msg)
     return 0
+
+def cmd_restart(ui, args):
+    # Stop and start Klipper and Moonraker again (tray menu)
+    filename = running_print()
+    if filename is not None:
+        if not ui.ask(L("Сейчас идёт печать: %s\n\nОтменить печать и"
+                        " перезапустить Klipper?", "A print is running: %s"
+                        "\n\nCancel the print and restart Klipper?")
+                      % (filename,)):
+            return 1
+    with launcher_lock():
+        cmd_stop(UserInterface(ui.console, True),
+                 ["--quiet", "--keep-tray"])
+    rc = cmd_start(ui, args + ["--no-ui"])
+    if rc == 0:
+        # Restarting Klipper does not reset a board that is in shutdown
+        state, msg = wait_klipper_ready(30.)
+        if state != "ready" and "as it is shutdown" in msg:
+            log.info("restart: the board is in shutdown - FIRMWARE_RESTART")
+            try:
+                klipper_request("gcode/firmware_restart", timeout=5.)
+            except Exception as e:
+                log.info("FIRMWARE_RESTART: %s", e)
+    return rc
+
+def cmd_watch(ui, args):
+    # Runs in the background while the Fluidd window is open.  When the
+    # window is closed: stop Klipper and Moonraker; during a print ask
+    # first (default: keep printing in the background).
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool,
+                                 ctypes.c_wchar_p]
+    mutex = k32.CreateMutexW(None, True, "Local\\KlipperFluiddWatcher")
+    if not mutex or ctypes.get_last_error() == 183:   # already running
+        return 0
+    user32 = ctypes.windll.user32
+    hwnd = None
+    deadline = time.monotonic() + 90.
+    while hwnd is None:
+        hwnd = find_fluidd_window()
+        if hwnd is None:
+            if time.monotonic() > deadline:
+                log.info("watch: no Fluidd window found")
+                return 0
+            time.sleep(1.)
+    log.info("watch: watching Fluidd window %s", hwnd)
+    while True:
+        time.sleep(2.)
+        if user32.IsWindow(hwnd):
+            continue
+        other = find_fluidd_window()
+        if other is not None:
+            hwnd = other
+            continue
+        break
+    log.info("watch: Fluidd window closed")
+    if not load_settings()["stop_on_window_close"]:
+        log.info("watch: switched off, keep running")
+        return 0
+    if not (klipper_running() or moonraker_running()):
+        return 0
+    filename = running_print()
+    if filename is not None:
+        if not ui.ask(L("Окно Fluidd закрыто, а сейчас идёт печать: %s\n\n"
+                        "Остановить печать и Klipper?\n\nНет - печать"
+                        " продолжится в фоне, Fluidd снова откроет %s.",
+                        "The Fluidd window was closed while printing: %s"
+                        "\n\nStop the print and Klipper?\n\nNo - the print"
+                        " continues in the background, %s opens Fluidd"
+                        " again.") % (filename, start_name())):
+            log.info("watch: keep printing in the background")
+            return 0
+    with launcher_lock():
+        return cmd_stop(UserInterface(ui.console, True), args + ["--quiet"])
 
 def cmd_status(ui, args):
     k_pid = read_pid("klipper")
@@ -1188,6 +1366,403 @@ def cmd_status(ui, args):
     print("Data:      %s (%s)" % (DATA_DIR, "portable" if PORTABLE
                                    else "installed"))
     return 0
+
+
+######################################################################
+# Tray icon (next to the clock, under "hidden icons")
+######################################################################
+
+TRAY_MUTEX = "Local\\KlipperForWindowsTray"
+TRAY_QUIT_EVENT = "Local\\KlipperForWindowsTrayQuit"
+TRAY_CLASS = "KlipperForWindowsTray"
+WM_TRAYICON = 0x8000 + 1
+WM_TRAYCOMMAND = 0x8000 + 3
+ID_OPEN, ID_PRINT, ID_FOLDER, ID_RESTART, ID_STOPCLOSE, ID_EXIT = range(
+    1001, 1007)
+
+def tray_running():
+    if not IS_WINDOWS:
+        return False
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenMutexW.restype = ctypes.c_void_p
+    k32.OpenMutexW.argtypes = [ctypes.c_uint32, ctypes.c_bool,
+                               ctypes.c_wchar_p]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = k32.OpenMutexW(0x00100000, False, TRAY_MUTEX)   # SYNCHRONIZE
+    if handle:
+        k32.CloseHandle(handle)
+        return True
+    return False
+
+def start_tray():
+    if IS_WINDOWS and load_settings()["tray"] and not tray_running():
+        run_launcher("tray")
+
+def signal_tray_quit():
+    # Ask a running tray icon to go away (Klipper was stopped elsewhere)
+    if not IS_WINDOWS:
+        return
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenEventW.restype = ctypes.c_void_p
+    k32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_bool,
+                               ctypes.c_wchar_p]
+    k32.SetEvent.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = k32.OpenEventW(0x0002, False, TRAY_QUIT_EVENT)  # MODIFY_STATE
+    if handle:
+        k32.SetEvent(handle)
+        k32.CloseHandle(handle)
+
+class TrayIcon:
+    def __init__(self, ui):
+        import ctypes, threading
+        from ctypes import wintypes
+        self.ui = ui
+        self.ct, self.wt = ctypes, wintypes
+        self.lock = threading.Lock()
+        self.tip = L("Klipper: запуск...", "Klipper: starting...")
+        self.shown_tip = None
+        self.balloons = []
+        self.last = {}
+        self.running = True
+        self.hwnd = None
+        self.icon_added = False
+        self.last_open = 0.
+        LRESULT = ctypes.c_ssize_t
+        self.WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND,
+                                          wintypes.UINT, wintypes.WPARAM,
+                                          wintypes.LPARAM)
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", wintypes.UINT),
+                        ("lpfnWndProc", self.WNDPROC),
+                        ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int),
+                        ("hInstance", wintypes.HINSTANCE),
+                        ("hIcon", wintypes.HICON),
+                        ("hCursor", wintypes.HANDLE),
+                        ("hbrBackground", wintypes.HBRUSH),
+                        ("lpszMenuName", wintypes.LPCWSTR),
+                        ("lpszClassName", wintypes.LPCWSTR)]
+        class GUID(ctypes.Structure):
+            _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                        ("Data3", wintypes.WORD),
+                        ("Data4", ctypes.c_ubyte * 8)]
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD),
+                        ("hWnd", wintypes.HWND),
+                        ("uID", wintypes.UINT),
+                        ("uFlags", wintypes.UINT),
+                        ("uCallbackMessage", wintypes.UINT),
+                        ("hIcon", wintypes.HICON),
+                        ("szTip", ctypes.c_wchar * 128),
+                        ("dwState", wintypes.DWORD),
+                        ("dwStateMask", wintypes.DWORD),
+                        ("szInfo", ctypes.c_wchar * 256),
+                        ("uVersion", wintypes.UINT),
+                        ("szInfoTitle", ctypes.c_wchar * 64),
+                        ("dwInfoFlags", wintypes.DWORD),
+                        ("guidItem", GUID),
+                        ("hBalloonIcon", wintypes.HICON)]
+        self.WNDCLASSW, self.NOTIFYICONDATAW = WNDCLASSW, NOTIFYICONDATAW
+        u32 = self.user32 = ctypes.WinDLL("user32", use_last_error=True)
+        s32 = self.shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        k32 = self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        W = wintypes
+        u32.DefWindowProcW.restype = LRESULT
+        u32.DefWindowProcW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+        u32.RegisterClassW.restype = W.ATOM
+        u32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        u32.CreateWindowExW.restype = W.HWND
+        u32.CreateWindowExW.argtypes = [
+            W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, W.HWND, W.HMENU,
+            W.HINSTANCE, W.LPVOID]
+        u32.DestroyWindow.argtypes = [W.HWND]
+        u32.GetMessageW.restype = W.BOOL
+        u32.GetMessageW.argtypes = [ctypes.POINTER(W.MSG), W.HWND,
+                                    W.UINT, W.UINT]
+        u32.TranslateMessage.argtypes = [ctypes.POINTER(W.MSG)]
+        u32.DispatchMessageW.restype = LRESULT
+        u32.DispatchMessageW.argtypes = [ctypes.POINTER(W.MSG)]
+        u32.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+        u32.RegisterWindowMessageW.restype = W.UINT
+        u32.RegisterWindowMessageW.argtypes = [W.LPCWSTR]
+        u32.LoadImageW.restype = W.HANDLE
+        u32.LoadImageW.argtypes = [W.HINSTANCE, W.LPCWSTR, W.UINT,
+                                   ctypes.c_int, ctypes.c_int, W.UINT]
+        u32.CreatePopupMenu.restype = W.HMENU
+        u32.AppendMenuW.argtypes = [W.HMENU, W.UINT, ctypes.c_size_t,
+                                    W.LPCWSTR]
+        u32.SetMenuDefaultItem.argtypes = [W.HMENU, W.UINT, W.UINT]
+        u32.TrackPopupMenu.restype = W.BOOL
+        u32.TrackPopupMenu.argtypes = [W.HMENU, W.UINT, ctypes.c_int,
+                                       ctypes.c_int, ctypes.c_int, W.HWND,
+                                       W.LPVOID]
+        u32.DestroyMenu.argtypes = [W.HMENU]
+        u32.GetCursorPos.argtypes = [ctypes.POINTER(W.POINT)]
+        u32.SetForegroundWindow.argtypes = [W.HWND]
+        u32.SetTimer.restype = ctypes.c_size_t
+        u32.SetTimer.argtypes = [W.HWND, ctypes.c_size_t, W.UINT, W.LPVOID]
+        s32.Shell_NotifyIconW.restype = W.BOOL
+        s32.Shell_NotifyIconW.argtypes = [W.DWORD,
+                                          ctypes.POINTER(NOTIFYICONDATAW)]
+        k32.GetModuleHandleW.restype = W.HMODULE
+        k32.GetModuleHandleW.argtypes = [W.LPCWSTR]
+        k32.CreateEventW.restype = ctypes.c_void_p
+        k32.CreateEventW.argtypes = [ctypes.c_void_p, W.BOOL, W.BOOL,
+                                     W.LPCWSTR]
+        k32.WaitForSingleObject.restype = W.DWORD
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, W.DWORD]
+    def _nid(self, flags):
+        nid = self.NOTIFYICONDATAW()
+        nid.cbSize = self.ct.sizeof(self.NOTIFYICONDATAW)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = flags
+        return nid
+    def _add_icon(self):
+        nid = self._nid(0x1 | 0x2 | 0x4)   # NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = WM_TRAYICON
+        nid.hIcon = self.hicon
+        nid.szTip = self.tip[:127]
+        self.icon_added = bool(self.shell32.Shell_NotifyIconW(
+            0, self.ct.byref(nid)))                  # NIM_ADD
+        self.shown_tip = self.tip
+        log.info("tray: icon added: %s", self.icon_added)
+    def _remove_icon(self):
+        if self.icon_added:
+            nid = self._nid(0)
+            self.shell32.Shell_NotifyIconW(2, self.ct.byref(nid))  # NIM_DELETE
+            self.icon_added = False
+    def _set_tip(self, tip):
+        nid = self._nid(0x4)                          # NIF_TIP
+        nid.szTip = tip[:127]
+        self.shell32.Shell_NotifyIconW(1, self.ct.byref(nid))    # NIM_MODIFY
+        self.shown_tip = tip
+    def _balloon(self, title, text, kind):
+        nid = self._nid(0x10)                         # NIF_INFO
+        nid.szInfoTitle = title[:63]
+        nid.szInfo = text[:255]
+        nid.dwInfoFlags = kind          # 1 info, 2 warning, 3 error
+        self.shell32.Shell_NotifyIconW(1, self.ct.byref(nid))
+        log.info("tray: notification: %s: %s", title, text)
+    # Printer state (background thread)
+    def _status_loop(self):
+        while self.running:
+            try:
+                tip, events = self._read_status()
+            except Exception:
+                log.exception("tray status")
+                tip, events = None, []
+            with self.lock:
+                if tip:
+                    self.tip = tip
+                self.balloons.extend(events)
+            time.sleep(3.)
+    def _read_status(self):
+        try:
+            res = moonraker_get(
+                "printer/objects/query?webhooks=state,state_message"
+                "&print_stats=state,filename&display_status=progress",
+                timeout=2.)["status"]
+        except Exception:
+            info = moonraker_info(timeout=1.)
+            if info is None:
+                return L("Klipper: Moonraker не отвечает",
+                         "Klipper: Moonraker does not answer"), []
+            kstate = info.get("klippy_state")
+            names = {"startup": L("запуск...", "starting..."),
+                     "disconnected": L("нет связи", "not connected"),
+                     "shutdown": L("аварийная остановка", "shutdown"),
+                     "error": L("ошибка", "error"),
+                     "ready": L("готов", "ready")}
+            return "Klipper: %s" % (names.get(kstate, kstate),), []
+        wh = res.get("webhooks", {})
+        ps = res.get("print_stats", {})
+        kstate = wh.get("state")
+        msg = (wh.get("state_message") or "").strip().split("\n")[0]
+        pstate = ps.get("state")
+        name = ps.get("filename") or ""
+        progress = int(100 * (res.get("display_status", {})
+                              .get("progress") or 0))
+        if kstate != "ready":
+            tip = "Klipper: %s" % (msg or kstate,)
+        elif pstate == "printing":
+            tip = L("Печать %d%%: %s", "Printing %d%%: %s") % (progress, name)
+        elif pstate == "paused":
+            tip = L("Пауза: %s", "Paused: %s") % (name,)
+        else:
+            tip = L("Klipper: готов", "Klipper: ready")
+        events = []
+        last_k, last_p = self.last.get("k"), self.last.get("p")
+        if last_p in ("printing", "paused") and pstate == "complete":
+            events.append((L("Печать завершена", "Print finished"), name, 1))
+        elif last_p in ("printing", "paused") and pstate == "error":
+            events.append((L("Печать прервана", "Print stopped"),
+                           name, 3))
+        if last_k == "ready" and kstate in ("shutdown", "error"):
+            events.append(("Klipper", msg or kstate, 2))
+        elif last_k in ("shutdown", "error") and kstate == "ready":
+            events.append(("Klipper", L("Принтер снова на связи",
+                                        "The printer is back"), 1))
+        self.last = {"k": kstate, "p": pstate}
+        return "Klipper - " + tip if not tip.startswith("Klipper") else tip, \
+            events
+    # Window messages (GUI thread)
+    def _on_timer(self):
+        if self.k32.WaitForSingleObject(self.quit_event, 0) == 0:
+            log.info("tray: asked to quit")
+            self._quit()
+            return
+        with self.lock:
+            tip = self.tip
+            balloons, self.balloons = self.balloons, []
+        if tip != self.shown_tip:
+            log.info("tray: %s", tip)
+            self._set_tip(tip)
+        for title, text, kind in balloons:
+            self._balloon(title, text, kind)
+    def _show_menu(self):
+        u32 = self.user32
+        stop_on_close = load_settings()["stop_on_window_close"]
+        menu = u32.CreatePopupMenu()
+        MF_STRING, MF_SEPARATOR, MF_CHECKED = 0x0, 0x800, 0x8
+        u32.AppendMenuW(menu, MF_STRING, ID_OPEN,
+                        L("Открыть Fluidd", "Open Fluidd"))
+        u32.SetMenuDefaultItem(menu, ID_OPEN, False)
+        u32.AppendMenuW(menu, MF_STRING, ID_PRINT,
+                        L("Печать файла...", "Print a file..."))
+        u32.AppendMenuW(menu, MF_STRING, ID_FOLDER,
+                        L("Папка printer_data", "printer_data folder"))
+        u32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+        u32.AppendMenuW(menu, MF_STRING, ID_RESTART,
+                        L("Перезапустить Klipper и Moonraker",
+                          "Restart Klipper and Moonraker"))
+        u32.AppendMenuW(menu, MF_STRING | (MF_CHECKED if stop_on_close
+                                           else 0), ID_STOPCLOSE,
+                        L("Выключать при закрытии окна Fluidd",
+                          "Stop when the Fluidd window is closed"))
+        u32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+        u32.AppendMenuW(menu, MF_STRING, ID_EXIT,
+                        L("Выход (остановить Klipper)",
+                          "Exit (stop Klipper)"))
+        pt = self.wt.POINT()
+        u32.GetCursorPos(self.ct.byref(pt))
+        u32.SetForegroundWindow(self.hwnd)
+        # TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY
+        cmd = u32.TrackPopupMenu(menu, 0x100 | 0x2 | 0x80, pt.x, pt.y, 0,
+                                 self.hwnd, None)
+        u32.PostMessageW(self.hwnd, 0, 0, 0)          # WM_NULL
+        u32.DestroyMenu(menu)
+        if cmd:
+            self._command(cmd)
+    def _command(self, cmd):
+        log.info("tray: command %d", cmd)
+        if cmd == ID_OPEN:
+            if time.monotonic() - self.last_open < 3.:
+                return              # double click / impatient clicks
+            self.last_open = time.monotonic()
+            run_launcher("start")
+        elif cmd == ID_PRINT:
+            run_launcher("print")
+        elif cmd == ID_FOLDER:
+            os.startfile(str(DATA_DIR))
+        elif cmd == ID_RESTART:
+            run_launcher("restart")
+        elif cmd == ID_STOPCLOSE:
+            value = not load_settings()["stop_on_window_close"]
+            save_setting("stop_on_window_close", value)
+            if value and find_fluidd_window():
+                start_watcher()
+        elif cmd == ID_EXIT:
+            self._exit()
+    def _exit(self):
+        filename = running_print()
+        if filename is not None:
+            if not self.ui.ask(L("Сейчас идёт печать: %s\n\nОстановить"
+                                 " печать и выйти?", "A print is running:"
+                                 " %s\n\nStop the print and exit?")
+                               % (filename,)):
+                return
+        self._remove_icon()
+        with launcher_lock():
+            cmd_stop(UserInterface(self.ui.console, True),
+                     ["--quiet", "--keep-tray"])
+        self._quit()
+    def _quit(self):
+        self.running = False
+        self._remove_icon()
+        if self.hwnd:
+            self.user32.DestroyWindow(self.hwnd)
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        try:
+            if msg == WM_TRAYICON:
+                event = lparam & 0xffff
+                if event == 0x0202:               # left button up
+                    self._command(ID_OPEN)
+                elif event in (0x0205, 0x007B):   # right button up / menu
+                    self._show_menu()
+                return 0
+            if msg == WM_TRAYCOMMAND:
+                self._command(int(wparam))
+                return 0
+            if msg == 0x0113:                     # WM_TIMER
+                self._on_timer()
+                return 0
+            if msg == self.taskbar_created:       # Explorer restarted
+                self._add_icon()
+                return 0
+            if msg == 0x0002:                     # WM_DESTROY
+                self.user32.PostQuitMessage(0)
+                return 0
+        except Exception:
+            log.exception("tray window message %s", msg)
+        return self.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+    def run(self):
+        import threading
+        ct, u32, k32 = self.ct, self.user32, self.k32
+        self.quit_event = k32.CreateEventW(None, False, False,
+                                           TRAY_QUIT_EVENT)
+        hinst = k32.GetModuleHandleW(None)
+        self._wndproc_ref = self.WNDPROC(self._wndproc)
+        wc = self.WNDCLASSW()
+        wc.lpfnWndProc = self._wndproc_ref
+        wc.hInstance = hinst
+        wc.lpszClassName = TRAY_CLASS
+        u32.RegisterClassW(ct.byref(wc))
+        self.taskbar_created = u32.RegisterWindowMessageW("TaskbarCreated")
+        self.hwnd = u32.CreateWindowExW(0, TRAY_CLASS, "Klipper", 0, 0, 0,
+                                        0, 0, None, None, hinst, None)
+        size = u32.GetSystemMetrics(49) or 16          # SM_CXSMICON
+        self.hicon = u32.LoadImageW(None, str(WIN_DIR / "klipper.ico"), 1,
+                                    size, size, 0x10)  # LR_LOADFROMFILE
+        self._add_icon()
+        u32.SetTimer(self.hwnd, 1, 1000, None)
+        threading.Thread(target=self._status_loop, daemon=True).start()
+        msg = self.wt.MSG()
+        while u32.GetMessageW(ct.byref(msg), None, 0, 0) > 0:
+            u32.TranslateMessage(ct.byref(msg))
+            u32.DispatchMessageW(ct.byref(msg))
+        self.running = False
+        self._remove_icon()
+        log.info("tray: exit")
+        return 0
+
+def cmd_tray(ui, args):
+    if not IS_WINDOWS:
+        return 1
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool,
+                                 ctypes.c_wchar_p]
+    mutex = k32.CreateMutexW(None, True, TRAY_MUTEX)
+    if not mutex or ctypes.get_last_error() == 183:   # already running
+        return 0
+    return TrayIcon(ui).run()
+
 
 class launcher_lock:
     # Only one launcher starts or stops things at a time (double clicks)
@@ -1237,7 +1812,8 @@ def setup_logging():
 def main():
     args = sys.argv[1:]
     cmds = {"install": cmd_install, "start": cmd_start, "stop": cmd_stop,
-            "status": cmd_status, "print": None}
+            "status": cmd_status, "print": None, "watch": cmd_watch,
+            "tray": cmd_tray, "restart": cmd_restart}
     words = [a for a in args if not a.startswith("--")]
     cmd = words[0] if words else "start"
     files = words[1:]
@@ -1252,6 +1828,8 @@ def main():
     elif cmd == "start" and files:
         cmd = "print"
     console = "--console" in args or cmd in ("install", "status")
+    global UI_CONSOLE
+    UI_CONSOLE = console
     ui = UserInterface(console, "--yes" in args)
     setup_logging()
     log.info("=== %s %s (python %s)", cmd, " ".join(args), sys.executable)
