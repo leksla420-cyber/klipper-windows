@@ -983,24 +983,7 @@ def focus_window(hwnd):
         user32.ShowWindow(hwnd, 9)   # SW_RESTORE
     user32.SetForegroundWindow(hwnd)
 
-def start_watcher():
-    # Background process that stops Klipper and Moonraker when the Fluidd
-    # window is closed (see cmd_watch)
-    if not IS_WINDOWS:
-        return
-    try:
-        subprocess.Popen([str(venv_python(gui=True))]
-                         + python_cmd()[1:] + [str(Path(__file__).resolve()),
-                                                "watch"],
-                         cwd=str(PKG_DIR), close_fds=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL,
-                         creationflags=CREATE_NEW_PROCESS_GROUP)
-    except OSError:
-        log.exception("unable to start the window watcher")
-
 def open_fluidd():
-    start_watcher()
     hwnd = find_fluidd_window()
     if hwnd:
         log.info("Fluidd window already open, bringing it to the front")
@@ -1189,66 +1172,8 @@ def cmd_stop(ui, args):
     if safe:
         msg += L("\nНагреватели и моторы выключены.",
                  "\nHeaters and motors are off.")
-    if "--quiet" not in args:
-        ui.info(msg)
+    ui.info(msg)
     return 0
-
-def cmd_watch(ui, args):
-    # Runs in the background while the Fluidd window is open.  When the
-    # window is closed: stop Klipper and Moonraker; during a print ask
-    # first (default: keep printing in the background).
-    import ctypes
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateMutexW.restype = ctypes.c_void_p
-    k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool,
-                                 ctypes.c_wchar_p]
-    mutex = k32.CreateMutexW(None, True, "Local\\KlipperFluiddWatcher")
-    if not mutex or ctypes.get_last_error() == 183:   # already running
-        return 0
-    user32 = ctypes.windll.user32
-    hwnd = None
-    deadline = time.monotonic() + 90.
-    while hwnd is None:
-        hwnd = find_fluidd_window()
-        if hwnd is None:
-            if time.monotonic() > deadline:
-                log.info("watch: no Fluidd window found")
-                return 0
-            time.sleep(1.)
-    log.info("watch: watching Fluidd window %s", hwnd)
-    while True:
-        time.sleep(2.)
-        if user32.IsWindow(hwnd):
-            continue
-        other = find_fluidd_window()
-        if other is not None:
-            hwnd = other
-            continue
-        break
-    log.info("watch: Fluidd window closed")
-    if not (klipper_running() or moonraker_running()):
-        return 0
-    state = filename = None
-    if klipper_port_open():
-        try:
-            res = klipper_request("objects/query", {"objects": {
-                "print_stats": ["state", "filename"]}}, timeout=3.)
-            state = res["status"]["print_stats"]["state"]
-            filename = res["status"]["print_stats"]["filename"]
-        except Exception:
-            pass
-    if state in ("printing", "paused"):
-        if not ui.ask(L("Окно Fluidd закрыто, а сейчас идёт печать: %s\n\n"
-                        "Остановить печать и Klipper?\n\nНет - печать"
-                        " продолжится в фоне, Fluidd снова откроет %s.",
-                        "The Fluidd window was closed while printing: %s"
-                        "\n\nStop the print and Klipper?\n\nNo - the print"
-                        " continues in the background, %s opens Fluidd"
-                        " again.") % (filename, start_name())):
-            log.info("watch: keep printing in the background")
-            return 0
-    with launcher_lock():
-        return cmd_stop(UserInterface(ui.console, True), args + ["--quiet"])
 
 def cmd_status(ui, args):
     k_pid = read_pid("klipper")
@@ -1312,7 +1237,7 @@ def setup_logging():
 def main():
     args = sys.argv[1:]
     cmds = {"install": cmd_install, "start": cmd_start, "stop": cmd_stop,
-            "status": cmd_status, "print": None, "watch": cmd_watch}
+            "status": cmd_status, "print": None}
     words = [a for a in args if not a.startswith("--")]
     cmd = words[0] if words else "start"
     files = words[1:]
