@@ -1,5 +1,12 @@
 # Changelog / Изменения
 
+## 0.1.1
+
+- Closing the Fluidd window stops Klipper and Moonraker. During a print it
+  asks first; "No" keeps printing in the background.
+- Закрытие окна Fluidd останавливает Klipper и Moonraker. Во время печати
+  сначала спрашивает; «Нет» — печать продолжается в фоне.
+
 ## 0.1.0 (beta)
 
 - Klipper host on Windows (USB serial), Moonraker, Fluidd v1.38.1.

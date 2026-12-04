@@ -22,8 +22,9 @@ virtual machine or Docker involved: you unzip a folder and start `Klipper.exe`.
 - **Portable.** Python 3.13 and all packages are inside the folder, so nothing
   gets installed and no internet is needed. The folder can live on any drive
   or a USB stick.
-- **No console windows.** Klipper and Moonraker run in the background.
-  Closing the Fluidd window does not stop a print.
+- **No console windows.** Klipper and Moonraker run in the background and
+  stop when you close the Fluidd window. If a print is running, it asks
+  first, and the print can continue in the background.
 - **Print from any folder.** Drop a `.gcode` file on `Klipper Print.exe`.
 - **Linux configs work without edits.** See below.
 - **The PC does not go to sleep** while a print is running or the printer is
@@ -63,7 +64,7 @@ virtual machine or Docker involved: you unzip a folder and start `Klipper.exe`.
 
 | Program | What it does |
 |---|---|
-| `Klipper.exe` | Starts Klipper and Moonraker in the background and opens Fluidd. If Fluidd is already open, it brings that window to the front. |
+| `Klipper.exe` | Starts Klipper and Moonraker in the background and opens Fluidd. If Fluidd is already open, it brings that window to the front. Closing the Fluidd window stops Klipper and Moonraker (during a print it asks first). |
 | `Klipper Print.exe` | Prints a G-code file from any folder. Drag the file onto it, or start it and pick the file. It shows the slicer time and filament and asks for confirmation. Then it copies the file to the printer, starts the print and opens Fluidd. |
 | `Klipper Stop.exe` | Stops everything. If a print is running it asks first, then turns off the heaters, fan and motors. |
 
