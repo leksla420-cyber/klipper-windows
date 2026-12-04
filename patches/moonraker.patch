@@ -1,0 +1,1235 @@
+diff --git a/moonraker/components/application.py b/moonraker/components/application.py
+index cbdd1af..93c8db9 100644
+--- a/moonraker/components/application.py
++++ b/moonraker/components/application.py
+@@ -40,8 +40,14 @@ from ..common import (
+     KlippyState
+ )
+ from ..utils import json_wrapper as jsonw
+-from streaming_form_data import StreamingFormDataParser, ParseFailedException
+-from streaming_form_data.targets import FileTarget, ValueTarget, SHA256Target
++try:
++    from streaming_form_data import StreamingFormDataParser, ParseFailedException
++    from streaming_form_data.targets import FileTarget, ValueTarget, SHA256Target
++except ImportError:  # no wheel for this platform (eg, Windows, new Python)
++    from ..utils.formdata import (  # type: ignore
++        StreamingFormDataParser, ParseFailedException, FileTarget,
++        ValueTarget, SHA256Target
++    )
+ 
+ # Annotation imports
+ from typing import (
+@@ -128,6 +134,17 @@ class MutableRouter(RuleRouter):
+ class PrimaryRouter(MutableRouter):
+     def __init__(self, config: ConfigHelper) -> None:
+         server = config.get_server()
++        # Optional web UI (eg, Fluidd) served from Moonraker itself, for
++        # installs without a separate web server (such as Windows)
++        self.web_root: Optional[str] = None
++        web_root = config.get("web_root", None)
++        if web_root is not None:
++            web_path = pathlib.Path(web_root).expanduser().resolve()
++            if web_path.joinpath("index.html").is_file():
++                self.web_root = str(web_path)
++            else:
++                server.add_warning(
++                    f"[server]: web_root '{web_root}' has no index.html")
+         max_ws_conns = config.getint('max_websocket_connections', MAX_WS_CONNS_DEFAULT)
+         self.verbose_logging = server.is_verbose_enabled()
+         tornado_ver = tornado.version_info
+@@ -150,6 +167,13 @@ class PrimaryRouter(MutableRouter):
+         hdlr = super().find_handler(request, **kwargs)
+         if hdlr is not None:
+             return hdlr
++        if self.web_root is not None and request.method in ("GET", "HEAD"):
++            return self.application.get_handler_delegate(
++                request, WebUIFileHandler,
++                target_kwargs={"path": self.web_root,
++                               "default_filename": "index.html"},
++                path_args=[url_unescape(request.path.lstrip("/"), plus=False)]
++            )
+         return self.application.get_handler_delegate(request, AuthorizedErrorHandler)
+ 
+     def log_request(self, handler: tornado.web.RequestHandler) -> None:
+@@ -250,6 +274,8 @@ class MoonrakerApp:
+             (f"{self._route_prefix}/server/redirect", RedirectHandler),
+             (f"{self._route_prefix}/server/jsonrpc", RPCHandler)
+         ):
++            if hdlr is WelcomeHandler and self.mutable_router.web_root:
++                continue
+             self.mutable_router.add_handler(ptrn, hdlr, None)
+ 
+         # Register handlers
+@@ -1104,6 +1130,27 @@ class RedirectHandler(AuthorizedRequestHandler):
+                 400, f"Unauthorized URL redirect: {url}")
+         self.redirect(url)
+ 
++class WebUIFileHandler(tornado.web.StaticFileHandler):
++    # Static files of the web UI.  Unknown paths fall back to index.html
++    # so client side routes keep working after a page reload.
++    def validate_absolute_path(
++        self, root: str, absolute_path: str
++    ) -> Optional[str]:
++        if not os.path.exists(absolute_path):
++            absolute_path = os.path.join(root, "index.html")
++        return super().validate_absolute_path(root, absolute_path)
++
++    def set_extra_headers(self, path: str) -> None:
++        if not path or path.endswith(".html"):
++            # Always fetch the page itself so UI updates are picked up
++            self.set_header("Cache-Control", "no-cache")
++
++    def log_exception(self, typ: Any, value: Any, tb: Any) -> None:
++        if isinstance(value, tornado.web.HTTPError):
++            return
++        super().log_exception(typ, value, tb)
++
++
+ class WelcomeHandler(tornado.web.RequestHandler):
+     def initialize(self) -> None:
+         self.server: Server = self.settings['server']
+diff --git a/moonraker/components/authorization.py b/moonraker/components/authorization.py
+index 52fc2d7..70fc9dd 100644
+--- a/moonraker/components/authorization.py
++++ b/moonraker/components/authorization.py
+@@ -19,7 +19,10 @@ import socket
+ import hmac
+ import logging
+ from tornado.web import HTTPError
+-from libnacl.sign import Signer, Verifier
++try:
++    from libnacl.sign import Signer, Verifier
++except Exception:  # libnacl or libsodium unavailable (eg, on Windows)
++    from ..utils.nacl_compat import Signer, Verifier  # type: ignore
+ from ..utils import json_wrapper as jsonw
+ from ..utils import parse_ip_address, get_proxy_ip
+ from ..common import RequestType, TransportType, SqlTableDefinition, UserInfo
+diff --git a/moonraker/components/dbus_manager.py b/moonraker/components/dbus_manager.py
+index 6a2b7b1..13391d4 100644
+--- a/moonraker/components/dbus_manager.py
++++ b/moonraker/components/dbus_manager.py
+@@ -8,9 +8,12 @@ import os
+ import asyncio
+ import pathlib
+ import logging
+-import dbus_fast
+-from dbus_fast.aio import MessageBus, ProxyInterface
+-from dbus_fast.constants import BusType
++try:
++    import dbus_fast
++    from dbus_fast.aio import MessageBus, ProxyInterface
++    from dbus_fast.constants import BusType
++except ImportError:  # D-Bus is not available (eg, on Windows)
++    dbus_fast = None  # type: ignore
+ 
+ # Annotation imports
+ from typing import (
+@@ -30,8 +33,10 @@ DOC_URL = (
+ )
+ 
+ class DbusManager:
+-    Variant = dbus_fast.Variant
+-    DbusError = dbus_fast.errors.DBusError
++    Variant = dbus_fast.Variant if dbus_fast is not None else None
++    DbusError = (
++        dbus_fast.errors.DBusError if dbus_fast is not None else Exception
++    )
+     def __init__(self, config: ConfigHelper) -> None:
+         self.server = config.get_server()
+         self.bus: Optional[MessageBus] = None
+@@ -39,7 +44,7 @@ class DbusManager:
+         self.warned: bool = False
+         st_path = pathlib.Path(STAT_PATH)
+         self.polkit_subject: List[Any] = []
+-        if not st_path.is_file():
++        if dbus_fast is None or not st_path.is_file():
+             return
+         proc_data = st_path.read_text()
+         start_clk_ticks = int(proc_data.split()[21])
+@@ -55,6 +60,9 @@ class DbusManager:
+         return self.bus is not None and self.bus.connected
+ 
+     async def component_init(self) -> None:
++        if dbus_fast is None:
++            logging.info("D-Bus is not available on this system")
++            return
+         try:
+             self.bus = MessageBus(bus_type=BusType.SYSTEM)
+             await self.bus.connect()
+diff --git a/moonraker/components/file_manager/file_manager.py b/moonraker/components/file_manager/file_manager.py
+index 6fe3ce3..b861e6d 100644
+--- a/moonraker/components/file_manager/file_manager.py
++++ b/moonraker/components/file_manager/file_manager.py
+@@ -7,6 +7,7 @@
+ from __future__ import annotations
+ import os
+ import sys
++import posixpath
+ import pathlib
+ import shutil
+ import logging
+@@ -18,8 +19,11 @@ import math
+ import shlex
+ import contextlib
+ from copy import deepcopy
+-from inotify_simple import INotify
+-from inotify_simple import flags as iFlags
++try:
++    from inotify_simple import INotify
++    from inotify_simple import flags as iFlags
++except Exception:  # inotify is Linux only
++    INotify = iFlags = None  # type: ignore
+ from ...utils import source_info
+ from ...utils import json_wrapper as jsonw
+ from ...common import RequestType, TransportType
+@@ -59,9 +63,11 @@ if TYPE_CHECKING:
+ VALID_GCODE_EXTS = ['.gcode', '.g', '.gco', '.ufp', '.nc']
+ METADATA_SCRIPT = os.path.abspath(os.path.join(
+     os.path.dirname(__file__), "metadata.py"))
+-WATCH_FLAGS = iFlags.CREATE | iFlags.DELETE | iFlags.MODIFY \
+-    | iFlags.MOVED_TO | iFlags.MOVED_FROM | iFlags.ONLYDIR \
+-    | iFlags.CLOSE_WRITE
++WATCH_FLAGS = 0
++if iFlags is not None:
++    WATCH_FLAGS = iFlags.CREATE | iFlags.DELETE | iFlags.MODIFY \
++        | iFlags.MOVED_TO | iFlags.MOVED_FROM | iFlags.ONLYDIR \
++        | iFlags.CLOSE_WRITE
+ 
+ class FileManager:
+     def __init__(self, config: ConfigHelper) -> None:
+@@ -84,9 +90,13 @@ class FileManager:
+         self.sync_lock = NotifySyncLock(config)
+         avail_observers: Dict[str, Type[BaseFileSystemObserver]] = {
+             "none": BaseFileSystemObserver,
+-            "inotify": InotifyObserver
++            "inotify": InotifyObserver,
++            "polling": PollingObserver
+         }
+-        observer = config.get("file_system_observer", "inotify").lower()
++        observer = config.get(
++            "file_system_observer",
++            "inotify" if INotify is not None else "polling"
++        ).lower()
+         obs_class = avail_observers.get(observer)
+         if obs_class is None:
+             self.server.add_warning(
+@@ -372,7 +382,9 @@ class FileManager:
+         root_dir = self.file_paths.get(root, None)
+         if root_dir is None or not full_path.startswith(root_dir):
+             return ""
+-        return os.path.relpath(full_path, start=root_dir)
++        rel_path = os.path.relpath(full_path, start=root_dir)
++        # API paths always use forward slashes (Windows uses backslashes)
++        return rel_path.replace(os.sep, "/") if os.sep != "/" else rel_path
+ 
+     def get_full_path(self, root: str, relative_path: str) -> pathlib.Path:
+         root_dir = self.file_paths.get(root, None)
+@@ -565,7 +577,8 @@ class FileManager:
+ 
+     def _convert_request_path(self, request_path: str) -> Tuple[str, str]:
+         # Parse the root, relative path, and disk path from a remote request
+-        parts = os.path.normpath(request_path).strip("/").split("/", 1)
++        # Request paths use forward slashes on all platforms
++        parts = posixpath.normpath(request_path).strip("/").split("/", 1)
+         if not parts:
+             raise self.server.error(f"Invalid path: {request_path}")
+         root = parts[0]
+@@ -1014,6 +1027,8 @@ class FileManager:
+                 if not os.path.exists(full_path):
+                     continue
+                 fname = full_path[len(path) + 1:]
++                if os.sep != "/":
++                    fname = fname.replace(os.sep, "/")
+                 finfo = self.get_path_info(full_path, root)
+                 filelist[fname] = finfo
+         if list_format:
+@@ -1468,6 +1483,109 @@ class BaseFileSystemObserver:
+         pass
+ 
+ 
++POLL_OBSERVER_INTERVAL = 2.
++POLL_OBSERVER_ROOTS = ("gcodes", "config")
++
++class PollingObserver(BaseFileSystemObserver):
++    """Detects files added, changed or removed outside of Moonraker (eg,
++    copied with a file manager or saved by a slicer) by periodically
++    scanning the watched roots.  Used where inotify is not available,
++    such as on Windows.  Changes made through Moonraker's API are still
++    reported immediately by the file manager itself."""
++    def __init__(
++        self,
++        config: ConfigHelper,
++        file_manager: FileManager,
++        gcode_metadata: MetadataStorage,
++        sync_lock: NotifySyncLock
++    ) -> None:
++        super().__init__(config, file_manager, gcode_metadata, sync_lock)
++        self.watched_roots: Dict[str, str] = {}
++        self.snapshots: Dict[str, Dict[str, Tuple[float, int, bool]]] = {}
++        self.poll_timer = self.event_loop.register_timer(self._poll_roots)
++
++    def add_root_watch(self, root: str, root_path: str) -> None:
++        if root in POLL_OBSERVER_ROOTS:
++            self.watched_roots[root] = root_path
++            self.snapshots.pop(root, None)
++        super().add_root_watch(root, root_path)
++
++    def initialize(self) -> None:
++        self.poll_timer.start()
++
++    def close(self) -> None:
++        self.poll_timer.stop()
++
++    def _scan_root(self, root_path: str) -> Dict[str, Tuple[float, int, bool]]:
++        snapshot: Dict[str, Tuple[float, int, bool]] = {}
++        for parent, dirs, files in os.walk(root_path):
++            dirs[:] = [d for d in dirs if not d.startswith(".")]
++            for dname in dirs:
++                snapshot[os.path.join(parent, dname)] = (0., 0, True)
++            for fname in files:
++                if fname.startswith("."):
++                    continue
++                fpath = os.path.join(parent, fname)
++                try:
++                    st = os.stat(fpath)
++                except OSError:
++                    continue
++                snapshot[fpath] = (st.st_mtime, st.st_size, False)
++        return snapshot
++
++    def _metadata_current(self, file_path: str) -> bool:
++        fm = self.file_manager
++        rel_path = fm.get_relative_path("gcodes", file_path)
++        path_info = fm.get_path_info(file_path, "gcodes", raise_error=False)
++        mdata = self.gcode_metadata.get(rel_path, {})
++        return (
++            bool(mdata) and mdata.get("size") == path_info.get("size") and
++            mdata.get("modified") == path_info.get("modified")
++        )
++
++    async def _poll_roots(self, eventtime: float) -> float:
++        fm = self.file_manager
++        for root, root_path in list(self.watched_roots.items()):
++            try:
++                snapshot = await self.event_loop.run_in_thread(
++                    self._scan_root, root_path)
++            except Exception:
++                logging.exception(f"Polling observer: failed to scan {root}")
++                continue
++            prev = self.snapshots.get(root)
++            self.snapshots[root] = snapshot
++            if prev is None:
++                # Initial scan: process files without current metadata
++                if root == "gcodes":
++                    for fpath, (_, _, is_dir) in snapshot.items():
++                        if not is_dir and not self._metadata_current(fpath):
++                            self.parse_gcode_metadata(fpath)
++                continue
++            for fpath, info in snapshot.items():
++                old = prev.get(fpath)
++                is_dir = info[2]
++                if old is None:
++                    action = "create_dir" if is_dir else "create_file"
++                elif not is_dir and old[:2] != info[:2]:
++                    action = "modify_file"
++                else:
++                    continue
++                if root == "gcodes" and not is_dir:
++                    if self._metadata_current(fpath):
++                        # Already handled by an API request
++                        continue
++                    await self.parse_gcode_metadata(fpath).wait()
++                fm._sched_changed_event(action, root, fpath)
++            for fpath, info in prev.items():
++                if fpath in snapshot:
++                    continue
++                is_dir = info[2]
++                self.clear_metadata(root, fpath, is_dir)
++                action = "delete_dir" if is_dir else "delete_file"
++                fm._sched_changed_event(action, root, fpath)
++        return eventtime + POLL_OBSERVER_INTERVAL
++
++
+ INOTIFY_BUNDLE_TIME = .25
+ INOTIFY_MOVE_TIME = 1.
+ 
+@@ -2610,7 +2728,12 @@ class MetadataStorage:
+             timeout = max(timeout, proc_timeout)
+         eventloop = self.server.get_event_loop()
+         md_cfg = await eventloop.run_in_thread(self._create_metadata_cfg, config)
+-        cmd = " ".join([sys.executable, METADATA_SCRIPT, "-c", shlex.quote(md_cfg)])
++        # Windows: run in UTF-8 mode, the config and paths may not be ASCII
++        py_opts = ["-X", "utf8"] if sys.platform == "win32" else []
++        cmd = " ".join([
++            shlex.quote(sys.executable), *py_opts, shlex.quote(METADATA_SCRIPT),
++            "-c", shlex.quote(md_cfg)
++        ])
+         result = bytearray()
+         try:
+             sc: SCMDComp = self.server.lookup_component('shell_command')
+diff --git a/moonraker/components/klippy_connection.py b/moonraker/components/klippy_connection.py
+index 0ff5c48..034858b 100644
+--- a/moonraker/components/klippy_connection.py
++++ b/moonraker/components/klippy_connection.py
+@@ -7,6 +7,7 @@
+ 
+ from __future__ import annotations
+ import os
++import sys
+ import time
+ import logging
+ import getpass
+@@ -66,9 +67,17 @@ PY_EXEC_KEY = "klippy_connection.executable"
+ class KlippyConnection:
+     def __init__(self, config: ConfigHelper) -> None:
+         self.server = config.get_server()
+-        self.uds_address = config.getpath(
+-            "klippy_uds_address", pathlib.Path("/tmp/klippy_uds")
+-        )
++        self.tcp_address: Optional[Tuple[str, int]] = None
++        if sys.platform == "win32":
++            # Windows: Klippy's API server listens on TCP (host:port)
++            addr = config.get("klippy_uds_address", "127.0.0.1:7126")
++            host, _, port = addr.rpartition(":")
++            self.tcp_address = (host or "127.0.0.1", int(port))
++            self.uds_address = pathlib.Path(addr)
++        else:
++            self.uds_address = config.getpath(
++                "klippy_uds_address", pathlib.Path("/tmp/klippy_uds")
++            )
+         self.writer: Optional[asyncio.StreamWriter] = None
+         self.connection_mutex: asyncio.Lock = asyncio.Lock()
+         self.event_loop = self.server.get_event_loop()
+@@ -293,9 +302,11 @@ class KlippyConnection:
+                 await asyncio.sleep(INIT_TIME)
+                 if self.closing or not self.server.is_running():
+                     return False
+-                if not self.uds_address.exists():
++                if self.tcp_address is not None:
++                    pass
++                elif not self.uds_address.exists():
+                     continue
+-                if not os.access(str(self.uds_address), os.R_OK | os.W_OK):
++                elif not os.access(str(self.uds_address), os.R_OK | os.W_OK):
+                     if self.log_no_access:
+                         user = getpass.getuser()
+                         logging.info(
+@@ -323,10 +334,15 @@ class KlippyConnection:
+     ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+         if not primary and not self.is_connected():
+             raise ServerError("Klippy Unix Connection Not Available", 503)
++        if self.tcp_address is not None:
++            return await asyncio.open_connection(
++                *self.tcp_address, limit=UNIX_BUFFER_LIMIT)
+         return await asyncio.open_unix_connection(
+             str(self.uds_address), limit=UNIX_BUFFER_LIMIT)
+ 
+     def _get_peer_credentials(self, writer: asyncio.StreamWriter) -> bool:
++        if self.tcp_address is not None:
++            return False
+         peer_cred = get_unix_peer_credentials(writer, "Klippy")
+         if not peer_cred:
+             return False
+diff --git a/moonraker/components/machine.py b/moonraker/components/machine.py
+index 09c1c7b..d25abdf 100644
+--- a/moonraker/components/machine.py
++++ b/moonraker/components/machine.py
+@@ -19,6 +19,7 @@ import shutil
+ import distro
+ import tempfile
+ import getpass
++import uuid
+ import configparser
+ from ..confighelper import FileSourceWrapper
+ from ..utils import source_info, cansocket, sysfs_devs, load_system_module
+@@ -82,10 +83,13 @@ class Machine:
+         self._allowed_services: List[str] = []
+         self._init_allowed_services()
+         dist_info: Dict[str, Any]
+-        dist_info = {'name': distro.name(pretty=True)}
+-        dist_info.update(distro.info())
+-        dist_info['release_info'] = distro.distro_release_info()
+-        dist_info['kernel_version'] = platform.release()
++        if sys.platform == "win32":
++            dist_info = _get_windows_dist_info()
++        else:
++            dist_info = {'name': distro.name(pretty=True)}
++            dist_info.update(distro.info())
++            dist_info['release_info'] = distro.distro_release_info()
++            dist_info['kernel_version'] = platform.release()
+         self.inside_container = False
+         self.moonraker_service_info: Dict[str, Any] = {}
+         self.sudo_req_lock = asyncio.Lock()
+@@ -581,6 +585,9 @@ class Machine:
+             'total_memory': None,
+             'memory_units': ""
+         }
++        if sys.platform == "win32":
++            cpu_info.update(_get_windows_cpu_info())
++            return cpu_info
+         if cpu_file.exists():
+             try:
+                 cpu_text = cpu_file.read_text().strip()
+@@ -619,6 +626,8 @@ class Machine:
+     def _check_inside_container(self) -> Dict[str, Any]:
+         cgroup_file = pathlib.Path(CGROUP_PATH)
+         virt_type = virt_id = "none"
++        if sys.platform == "win32":
++            return {'virt_type': virt_type, 'virt_identifier': virt_id}
+         if cgroup_file.exists():
+             try:
+                 data = cgroup_file.read_text()
+@@ -669,6 +678,17 @@ class Machine:
+             return
+         network: Dict[str, Any] = {}
+         canbus: Dict[str, Any] = {}
++        if sys.platform == "win32":
++            # Windows: no "ip" command, use the host's addresses
++            network = self._get_windows_network()
++            prev_network = self.system_info.get('network', {})
++            if network != prev_network:
++                self._find_public_ip()
++                if notify:
++                    self.server.send_event("machine:net_state_changed", network)
++            self.system_info['network'] = network
++            self.system_info['canbus'] = canbus
++            return
+         try:
+             # get network interfaces
+             resp = await self.addr_cmd.run_with_response(log_complete=False)
+@@ -718,6 +738,35 @@ class Machine:
+         self.system_info['network'] = network
+         self.system_info['canbus'] = canbus
+ 
++    def _get_windows_network(self) -> Dict[str, Any]:
++        addresses: List[Dict[str, Any]] = []
++        try:
++            infos = socket.getaddrinfo(socket.gethostname(), None)
++        except OSError:
++            infos = []
++        seen: set = set()
++        for info in infos:
++            addr = str(info[4][0]).split("%")[0]
++            if addr in seen:
++                continue
++            seen.add(addr)
++            try:
++                ip = ipaddress.ip_address(addr)
++            except ValueError:
++                continue
++            if ip.is_loopback:
++                continue
++            addresses.append({
++                'family': "ipv4" if ip.version == 4 else "ipv6",
++                'address': addr,
++                'is_link_local': ip.is_link_local
++            })
++        if not addresses:
++            return {}
++        node = uuid.getnode()
++        mac = ":".join(f"{(node >> s) & 0xff:02x}" for s in range(40, -1, -8))
++        return {"lan": {'mac_address': mac, 'ip_addresses': addresses}}
++
+     async def get_public_network(self) -> Dict[str, Any]:
+         wifis = await self._get_wifi_interfaces()
+         public_intf = self._find_public_interface()
+@@ -776,7 +825,10 @@ class Machine:
+             ("2001:db8::1234", 1, socket.AF_INET6),
+         ]
+         for (addr, port, fam) in addr_info:
+-            s = socket.socket(fam, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK)
++            s = socket.socket(
++                fam, socket.SOCK_DGRAM | getattr(socket, "SOCK_NONBLOCK", 0)
++            )
++            s.setblocking(False)
+             try:
+                 if addr == "<broadcast>":
+                     s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+@@ -794,6 +846,8 @@ class Machine:
+         return src_ip
+ 
+     async def _get_wifi_interfaces(self) -> Dict[str, Any]:
++        if sys.platform == "win32":
++            return {}
+         # get wifi interfaces
+         shell_cmd: SCMDComp = self.server.lookup_component('shell_command')
+         wifi_intfs: Dict[str, Any] = {}
+@@ -930,6 +984,83 @@ class Machine:
+         return libcam_devs
+ 
+ 
++def _read_windows_registry(path: str, names: List[str]) -> Dict[str, str]:
++    import winreg
++    values: Dict[str, str] = {}
++    try:
++        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
++            for name in names:
++                try:
++                    values[name] = str(winreg.QueryValueEx(key, name)[0]).strip()
++                except OSError:
++                    values[name] = ""
++    except OSError:
++        values = {name: "" for name in names}
++    return values
++
++def _get_windows_dist_info() -> Dict[str, Any]:
++    reg = _read_windows_registry(
++        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
++        ["ProductName", "DisplayVersion", "ReleaseId", "CurrentBuild", "UBR"]
++    )
++    product = reg["ProductName"] or "Windows"
++    build = reg["CurrentBuild"]
++    if build.isdigit() and int(build) >= 22000:
++        # The registry still reports "Windows 10" on Windows 11
++        product = product.replace("Windows 10", "Windows 11")
++    release = reg["DisplayVersion"] or reg["ReleaseId"]
++    ver = platform.version()
++    parts = (ver.split(".") + ["", "", ""])[:3]
++    return {
++        'name': f"{product} {release}".strip(),
++        'id': "windows",
++        'version': ver,
++        'version_parts': {
++            'major': parts[0], 'minor': parts[1], 'build_number': parts[2]
++        },
++        'like': "",
++        'codename': release,
++        'release_info': {},
++        'kernel_version': f"{ver}.{reg['UBR']}" if reg["UBR"] else ver
++    }
++
++def _get_windows_cpu_info() -> Dict[str, Any]:
++    import ctypes
++    info: Dict[str, Any] = {}
++    cpu = _read_windows_registry(
++        r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
++        ["ProcessorNameString"]
++    )
++    info['cpu_desc'] = cpu["ProcessorNameString"]
++    bios = _read_windows_registry(
++        r"HARDWARE\DESCRIPTION\System\BIOS",
++        ["SystemManufacturer", "SystemProductName"]
++    )
++    info['model'] = " ".join(
++        [bios["SystemManufacturer"], bios["SystemProductName"]]
++    ).strip()
++
++    class MemoryStatusEx(ctypes.Structure):
++        _fields_ = [
++            ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
++            ("ullTotalPhys", ctypes.c_ulonglong),
++            ("ullAvailPhys", ctypes.c_ulonglong),
++            ("ullTotalPageFile", ctypes.c_ulonglong),
++            ("ullAvailPageFile", ctypes.c_ulonglong),
++            ("ullTotalVirtual", ctypes.c_ulonglong),
++            ("ullAvailVirtual", ctypes.c_ulonglong),
++            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)
++        ]
++    try:
++        mstat = MemoryStatusEx()
++        mstat.dwLength = ctypes.sizeof(MemoryStatusEx)
++        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mstat)):
++            info['total_memory'] = mstat.ullTotalPhys // 1024
++            info['memory_units'] = "kB"
++    except Exception:
++        logging.info("Error reading Windows memory status")
++    return info
++
+ class BaseProvider:
+     def __init__(self, config: ConfigHelper) -> None:
+         self.server = config.get_server()
+@@ -948,11 +1079,18 @@ class BaseProvider:
+         return await machine.exec_sudo_command(command)
+ 
+     async def shutdown(self) -> None:
++        if sys.platform == "win32":
++            # Never power off the Windows PC from the web interface
++            raise self.server.error(
++                "Host shutdown is not supported on Windows", 400)
+         act = self.shutdown_action
+         cmd = f"systemctl {act}" if HAS_SYSCTL else act
+         await self._exec_sudo_command(cmd)
+ 
+     async def reboot(self) -> None:
++        if sys.platform == "win32":
++            raise self.server.error(
++                "Host reboot is not supported on Windows", 400)
+         cmd = "systemctl reboot" if HAS_SYSCTL else "reboot"
+         await self._exec_sudo_command(cmd)
+ 
+diff --git a/moonraker/components/proc_stats.py b/moonraker/components/proc_stats.py
+index b3aa706..260b43c 100644
+--- a/moonraker/components/proc_stats.py
++++ b/moonraker/components/proc_stats.py
+@@ -6,8 +6,12 @@
+ 
+ from __future__ import annotations
+ import asyncio
++import sys
+ import struct
+-import fcntl
++try:
++    import fcntl
++except ImportError:  # Windows
++    fcntl = None  # type: ignore
+ import time
+ import re
+ import os
+@@ -65,6 +69,12 @@ THROTTLED_FLAGS = {
+     1 << 19: "Previously Temperature Limited"
+ }
+ 
++def get_system_uptime() -> float:
++    if sys.platform == "win32":
++        import ctypes
++        return ctypes.windll.kernel32.GetTickCount64() / 1000.
++    return time.clock_gettime(time.CLOCK_BOOTTIME)
++
+ class ProcStats:
+     def __init__(self, config: ConfigHelper) -> None:
+         self.server = config.get_server()
+@@ -128,7 +138,7 @@ class ProcStats:
+             'cpu_temp': cpu_temp,
+             'network': self.last_net_stats,
+             'system_cpu_usage': self.cpu_usage,
+-            'system_uptime': time.clock_gettime(time.CLOCK_BOOTTIME),
++            'system_uptime': get_system_uptime(),
+             'system_memory': self.memory_usage,
+             'websocket_connections': websocket_count
+         }
+@@ -217,6 +227,8 @@ class ProcStats:
+         return ret
+ 
+     def _read_system_files(self) -> Tuple:
++        if sys.platform == "win32":
++            return self._read_windows_stats()
+         mem, units = self._get_memory_usage()
+         temp = self._get_cpu_temperature()
+         net_stats = self._get_net_stats()
+@@ -224,6 +236,80 @@ class ProcStats:
+         self._update_system_memory()
+         return temp, mem, units, net_stats
+ 
++    def _read_windows_stats(self) -> Tuple:
++        # Windows: memory and CPU load from the Win32 API (values in kB
++        # like /proc/meminfo).  No CPU temperature or network counters.
++        import ctypes
++        from ctypes import wintypes
++
++        class MemStatus(ctypes.Structure):
++            _fields_ = [
++                ("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
++                ("ullTotalPhys", ctypes.c_ulonglong),
++                ("ullAvailPhys", ctypes.c_ulonglong),
++                ("ullTotalPageFile", ctypes.c_ulonglong),
++                ("ullAvailPageFile", ctypes.c_ulonglong),
++                ("ullTotalVirtual", ctypes.c_ulonglong),
++                ("ullAvailVirtual", ctypes.c_ulonglong),
++                ("ullAvailExtendedVirtual", ctypes.c_ulonglong)
++            ]
++
++        class ProcMemCounters(ctypes.Structure):
++            _fields_ = [
++                ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
++                ("PeakWorkingSetSize", ctypes.c_size_t),
++                ("WorkingSetSize", ctypes.c_size_t),
++                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
++                ("QuotaPagedPoolUsage", ctypes.c_size_t),
++                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
++                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
++                ("PagefileUsage", ctypes.c_size_t),
++                ("PeakPagefileUsage", ctypes.c_size_t)
++            ]
++
++        kernel32 = ctypes.windll.kernel32
++        mem: Optional[int] = None
++        units: Optional[str] = None
++        try:
++            pmc = ProcMemCounters()
++            pmc.cb = ctypes.sizeof(pmc)
++            if ctypes.windll.psapi.GetProcessMemoryInfo(
++                kernel32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb
++            ):
++                mem, units = pmc.WorkingSetSize // 1024, "kB"
++        except Exception:
++            pass
++        try:
++            mstat = MemStatus()
++            mstat.dwLength = ctypes.sizeof(mstat)
++            if kernel32.GlobalMemoryStatusEx(ctypes.byref(mstat)):
++                total = mstat.ullTotalPhys // 1024
++                avail = mstat.ullAvailPhys // 1024
++                self.memory_usage.update(
++                    {"total": total, "available": avail, "used": total - avail}
++                )
++        except Exception:
++            pass
++        try:
++            idle, kern, user = (wintypes.FILETIME() for _ in range(3))
++            if kernel32.GetSystemTimes(
++                ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)
++            ):
++                def ft(t: Any) -> int:
++                    return (t.dwHighDateTime << 32) | t.dwLowDateTime
++                cpu_idle = ft(idle)
++                cpu_sum = ft(kern) + ft(user)  # kernel time includes idle
++                if "cpu" in self.last_cpu_stats:
++                    last_sum, last_idle = self.last_cpu_stats["cpu"]
++                    cpu_delta = cpu_sum - last_sum
++                    if cpu_delta > 0:
++                        used = cpu_delta - (cpu_idle - last_idle)
++                        self.cpu_usage = {"cpu": round(100 * used / cpu_delta, 2)}
++                self.last_cpu_stats["cpu"] = (cpu_sum, cpu_idle)
++        except Exception:
++            pass
++        return None, mem, units, {}
++
+     def _get_memory_usage(self) -> Tuple[Optional[int], Optional[str]]:
+         try:
+             mem_data = self.smaps.read_text()
+diff --git a/moonraker/components/shell_command.py b/moonraker/components/shell_command.py
+index 739fff8..8863e05 100644
+--- a/moonraker/components/shell_command.py
++++ b/moonraker/components/shell_command.py
+@@ -6,12 +6,19 @@
+ 
+ from __future__ import annotations
+ import os
++import sys
+ import shlex
+ import logging
+ import signal
+ import asyncio
+ from ..utils import ServerError
+ 
++# Windows: don't open a console window for each child process
++WIN_NO_WINDOW: Dict[str, Any] = {}
++if sys.platform == "win32":
++    import subprocess
++    WIN_NO_WINDOW["creationflags"] = subprocess.CREATE_NO_WINDOW
++
+ # Annotation imports
+ from typing import (
+     TYPE_CHECKING,
+@@ -156,7 +163,11 @@ class ShellCommand:
+         if self.proc is not None:
+             exit_success = False
+             sig_idx = min(2, max(0, sig_idx))
+-            sigs = [signal.SIGINT, signal.SIGTERM, signal.SIGKILL][sig_idx:]
++            if sys.platform == "win32":
++                # Windows only supports SIGTERM (TerminateProcess)
++                sigs = [signal.SIGTERM]
++            else:
++                sigs = [signal.SIGINT, signal.SIGTERM, signal.SIGKILL][sig_idx:]
+             for sig in sigs:
+                 try:
+                     self.proc.send_signal(sig)
+@@ -303,14 +314,16 @@ class ShellCommand:
+                 transport, protocol = await loop.subprocess_exec(
+                     protocol_factory, *self.command, stdin=stdpipe,
+                     stdout=asyncio.subprocess.PIPE,
+-                    stderr=errpipe, env=self.env, cwd=self.cwd)
++                    stderr=errpipe, env=self.env, cwd=self.cwd,
++                    **WIN_NO_WINDOW)
+                 self.proc = asyncio.subprocess.Process(
+                     transport, protocol, loop)
+             else:
+                 self.proc = await asyncio.create_subprocess_exec(
+                     *self.command, stdin=stdpipe,
+                     stdout=asyncio.subprocess.PIPE,
+-                    stderr=errpipe, env=self.env, cwd=self.cwd)
++                    stderr=errpipe, env=self.env, cwd=self.cwd,
++                    **WIN_NO_WINDOW)
+         except asyncio.CancelledError:
+             raise
+         except Exception:
+diff --git a/moonraker/eventloop.py b/moonraker/eventloop.py
+index d97d6fa..e6319e2 100644
+--- a/moonraker/eventloop.py
++++ b/moonraker/eventloop.py
+@@ -6,6 +6,7 @@
+ 
+ from __future__ import annotations
+ import os
++import sys
+ import contextlib
+ import asyncio
+ import inspect
+@@ -51,8 +52,13 @@ class EventLoop:
+     def reset(self) -> None:
+         self.aioloop = asyncio.get_running_loop()
+         self.bg_tasks: Set[asyncio.Task] = set()
+-        self.add_signal_handler = self.aioloop.add_signal_handler
+-        self.remove_signal_handler = self.aioloop.remove_signal_handler
++        if sys.platform == "win32":
++            # Windows: asyncio has no signal handler support
++            self.add_signal_handler = lambda *args, **kwargs: None
++            self.remove_signal_handler = lambda *args, **kwargs: False
++        else:
++            self.add_signal_handler = self.aioloop.add_signal_handler
++            self.remove_signal_handler = self.aioloop.remove_signal_handler
+         self.add_reader = self.aioloop.add_reader
+         self.add_writer = self.aioloop.add_writer
+         self.remove_reader = self.aioloop.remove_reader
+diff --git a/moonraker/server.py b/moonraker/server.py
+index 735c0b4..d917598 100755
+--- a/moonraker/server.py
++++ b/moonraker/server.py
+@@ -213,7 +213,8 @@ class Server:
+     async def start_server(self, connect_to_klippy: bool = True) -> None:
+         # Open Unix Socket Server
+         extm: ExtensionManager = self.lookup_component("extensions")
+-        await extm.start_unix_server()
++        if sys.platform != "win32":
++            await extm.start_unix_server()
+ 
+         # Start HTTP Server
+         logging.info(
+diff --git a/moonraker/utils/filelock.py b/moonraker/utils/filelock.py
+index 3b6a648..df048ec 100644
+--- a/moonraker/utils/filelock.py
++++ b/moonraker/utils/filelock.py
+@@ -6,7 +6,10 @@
+ 
+ from __future__ import annotations
+ import os
+-import fcntl
++try:
++    import fcntl
++except ImportError:  # Windows
++    fcntl = None  # type: ignore
+ import errno
+ import logging
+ import pathlib
+@@ -42,6 +45,9 @@ class AsyncExclusiveFileLock(contextlib.AbstractAsyncContextManager):
+         await self.release()
+ 
+     def _get_lock(self) -> bool:
++        if fcntl is None:
++            # No flock() on Windows - acquire() allows unlocked entry
++            raise OSError(errno.ENOSYS, "File locking is not available")
+         flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
+         fd = os.open(str(self.lock_path), flags, 0o644)
+         with contextlib.suppress(PermissionError):
+diff --git a/moonraker/utils/formdata.py b/moonraker/utils/formdata.py
+new file mode 100644
+index 0000000..2b89fcb
+--- /dev/null
++++ b/moonraker/utils/formdata.py
+@@ -0,0 +1,251 @@
++# Pure Python implementation of the subset of the "streaming_form_data"
++# package API used by Moonraker's upload handler.  It is used when that
++# package (a compiled extension) is not available for the platform, for
++# example on Windows with newer Python versions.
++#
++# This file may be distributed under the terms of the GNU GPLv3 license
++
++from __future__ import annotations
++import re
++import hashlib
++from urllib.parse import unquote
++from typing import Any, Dict, List, Optional, Tuple
++
++MAX_HEADER_SIZE = 64 * 1024
++
++class ParseFailedException(Exception):
++    pass
++
++
++class BaseTarget:
++    def __init__(self) -> None:
++        self.multipart_filename: Optional[str] = None
++        self.multipart_content_type: Optional[str] = None
++        self._finished = False
++
++    def start(self) -> None:
++        self.on_start()
++
++    def data_received(self, chunk: bytes) -> None:
++        self.on_data_received(chunk)
++
++    def finish(self) -> None:
++        if not self._finished:
++            self._finished = True
++            self.on_finish()
++
++    def on_start(self) -> None:
++        pass
++
++    def on_data_received(self, chunk: bytes) -> None:
++        pass
++
++    def on_finish(self) -> None:
++        pass
++
++
++class ValueTarget(BaseTarget):
++    def __init__(self) -> None:
++        super().__init__()
++        self._values: List[bytes] = []
++
++    def on_data_received(self, chunk: bytes) -> None:
++        self._values.append(chunk)
++
++    @property
++    def value(self) -> bytes:
++        return b"".join(self._values)
++
++
++class FileTarget(BaseTarget):
++    def __init__(self, filename: str, allow_overwrite: bool = True) -> None:
++        super().__init__()
++        self.filename = filename
++        self._mode = "wb" if allow_overwrite else "xb"
++        self._fd: Any = None
++
++    def on_start(self) -> None:
++        self._fd = open(self.filename, self._mode)
++
++    def on_data_received(self, chunk: bytes) -> None:
++        if self._fd is not None:
++            self._fd.write(chunk)
++
++    def on_finish(self) -> None:
++        if self._fd is not None:
++            self._fd.close()
++            self._fd = None
++
++
++class SHA256Target(BaseTarget):
++    def __init__(self) -> None:
++        super().__init__()
++        self._hash = hashlib.sha256()
++
++    def on_data_received(self, chunk: bytes) -> None:
++        self._hash.update(chunk)
++
++    @property
++    def value(self) -> str:
++        return self._hash.hexdigest()
++
++
++_PARAM_RE = re.compile(r';\s*([^\s=;]+)\s*=\s*("(?:[^"\\]|\\.)*"|[^;]*)')
++
++def _parse_header_value(value: str) -> Tuple[str, Dict[str, str]]:
++    main, _, rest = value.partition(";")
++    params: Dict[str, str] = {}
++    for match in _PARAM_RE.finditer(";" + rest):
++        key = match.group(1).lower()
++        val = match.group(2).strip()
++        if len(val) >= 2 and val[0] == val[-1] == '"':
++            val = val[1:-1].replace('\\"', '"')
++        if key.endswith("*"):
++            # RFC 5987 extended value, eg: filename*=UTF-8''name.gcode
++            charset, _, encoded = val.partition("'")
++            _, _, encoded = encoded.partition("'")
++            try:
++                val = unquote(encoded, encoding=charset or "utf-8")
++            except LookupError:
++                val = unquote(encoded)
++            key = key[:-1]
++            params[key + "*"] = val
++            continue
++        params.setdefault(key, val)
++    for key in list(params.keys()):
++        if key.endswith("*"):
++            params[key[:-1]] = params.pop(key)
++    return main.strip().lower(), params
++
++
++class StreamingFormDataParser:
++    def __init__(self, headers: Any) -> None:
++        content_type = headers.get("Content-Type", "")
++        main, params = _parse_header_value(content_type)
++        boundary = params.get("boundary")
++        if main != "multipart/form-data" or not boundary:
++            raise ParseFailedException(
++                f"Invalid Content-Type for a form upload: {content_type}")
++        self._delimiter = b"--" + boundary.encode("latin-1")
++        self._body_marker = b"\r\n" + self._delimiter
++        self._targets: Dict[str, List[BaseTarget]] = {}
++        self._active: List[BaseTarget] = []
++        self._buffer = b""
++        self._state = "preamble"
++
++    def register(self, name: str, target: BaseTarget) -> None:
++        self._targets.setdefault(name, []).append(target)
++
++    def data_received(self, data: bytes) -> None:
++        if self._state == "error":
++            raise ParseFailedException("Parser is in an error state")
++        try:
++            self._buffer += data
++            self._process()
++        except ParseFailedException:
++            self._state = "error"
++            self._finish_part()
++            raise
++        except Exception as e:
++            self._state = "error"
++            self._finish_part()
++            raise ParseFailedException(str(e)) from e
++
++    def _process(self) -> None:
++        while True:
++            state = self._state
++            buf = self._buffer
++            if state == "preamble":
++                idx = buf.find(self._delimiter)
++                if idx < 0:
++                    keep = len(self._delimiter) - 1
++                    self._buffer = buf[-keep:] if len(buf) > keep else buf
++                    return
++                self._buffer = buf[idx + len(self._delimiter):]
++                self._state = "delimiter"
++            elif state == "delimiter":
++                # After a delimiter: "--" ends the body, otherwise the
++                # rest of the line (optional whitespace) and a CRLF
++                if len(buf) < 2:
++                    return
++                if buf[:2] == b"--":
++                    self._state = "done"
++                    self._buffer = b""
++                    return
++                idx = buf.find(b"\r\n")
++                if idx < 0:
++                    if len(buf) > 1024:
++                        raise ParseFailedException("Malformed delimiter")
++                    return
++                if buf[:idx].strip(b" \t"):
++                    raise ParseFailedException("Malformed delimiter")
++                self._buffer = buf[idx + 2:]
++                self._state = "headers"
++            elif state == "headers":
++                if buf[:2] == b"\r\n":
++                    raw_headers, self._buffer = b"", buf[2:]
++                else:
++                    idx = buf.find(b"\r\n\r\n")
++                    if idx < 0:
++                        if len(buf) > MAX_HEADER_SIZE:
++                            raise ParseFailedException("Part headers too large")
++                        return
++                    raw_headers, self._buffer = buf[:idx], buf[idx + 4:]
++                self._start_part(raw_headers)
++                self._state = "body"
++            elif state == "body":
++                idx = buf.find(self._body_marker)
++                if idx < 0:
++                    keep = len(self._body_marker) - 1
++                    if len(buf) > keep:
++                        self._send(buf[:-keep])
++                        self._buffer = buf[-keep:]
++                    return
++                self._send(buf[:idx])
++                self._finish_part()
++                self._buffer = buf[idx + len(self._body_marker):]
++                self._state = "delimiter"
++            else:
++                # Epilogue (or error) - ignore remaining data
++                self._buffer = b""
++                return
++
++    def _start_part(self, raw_headers: bytes) -> None:
++        try:
++            text = raw_headers.decode("utf-8")
++        except UnicodeDecodeError:
++            text = raw_headers.decode("latin-1")
++        name: Optional[str] = None
++        filename: Optional[str] = None
++        content_type: Optional[str] = None
++        for line in text.split("\r\n"):
++            hname, sep, hvalue = line.partition(":")
++            if not sep:
++                continue
++            hname = hname.strip().lower()
++            if hname == "content-disposition":
++                disp, params = _parse_header_value(hvalue)
++                if disp != "form-data":
++                    raise ParseFailedException(
++                        f"Unexpected Content-Disposition: {hvalue}")
++                name = params.get("name")
++                filename = params.get("filename")
++            elif hname == "content-type":
++                content_type = hvalue.strip()
++        if name is None:
++            raise ParseFailedException("Form part without a name")
++        self._active = list(self._targets.get(name, []))
++        for target in self._active:
++            target.multipart_filename = filename
++            target.multipart_content_type = content_type
++            target.start()
++
++    def _send(self, data: bytes) -> None:
++        if data:
++            for target in self._active:
++                target.data_received(data)
++
++    def _finish_part(self) -> None:
++        active, self._active = self._active, []
++        for target in active:
++            target.finish()
+diff --git a/moonraker/utils/nacl_compat.py b/moonraker/utils/nacl_compat.py
+new file mode 100644
+index 0000000..b8da6df
+--- /dev/null
++++ b/moonraker/utils/nacl_compat.py
+@@ -0,0 +1,43 @@
++# Ed25519 signing compatible with the subset of libnacl.sign used by
++# Moonraker, implemented with PyNaCl.  Used when libnacl or the libsodium
++# shared library is not available (eg, on Windows).
++#
++# This file may be distributed under the terms of the GNU GPLv3 license
++
++from __future__ import annotations
++import nacl.signing
++import nacl.exceptions
++from typing import Optional, Union
++
++
++class Signer:
++    def __init__(self, seed: Optional[bytes] = None) -> None:
++        if seed is None:
++            self._key = nacl.signing.SigningKey.generate()
++        else:
++            self._key = nacl.signing.SigningKey(seed)
++        self.seed: bytes = bytes(self._key)
++        self.vk: bytes = bytes(self._key.verify_key)
++
++    def hex_seed(self) -> bytes:
++        return self.seed.hex().encode()
++
++    def hex_vk(self) -> bytes:
++        return self.vk.hex().encode()
++
++    def signature(self, msg: bytes) -> bytes:
++        return self._key.sign(msg).signature
++
++
++class Verifier:
++    def __init__(self, vk_hex: Union[str, bytes]) -> None:
++        if isinstance(vk_hex, bytes):
++            vk_hex = vk_hex.decode()
++        self._key = nacl.signing.VerifyKey(bytes.fromhex(vk_hex))
++
++    def verify(self, smessage: bytes) -> bytes:
++        # "smessage" is the 64 byte signature followed by the message
++        try:
++            return self._key.verify(smessage)
++        except nacl.exceptions.BadSignatureError as e:
++            raise ValueError("Failed to validate message") from e
+diff --git a/moonraker/utils/sysfs_devs.py b/moonraker/utils/sysfs_devs.py
+index 8764c57..2397ecb 100644
+--- a/moonraker/utils/sysfs_devs.py
++++ b/moonraker/utils/sysfs_devs.py
+@@ -5,7 +5,10 @@
+ # This file may be distributed under the terms of the GNU GPLv3 license
+ from __future__ import annotations
+ import os
+-import fcntl
++try:
++    import fcntl
++except ImportError:  # Windows
++    fcntl = None  # type: ignore
+ import ctypes
+ import pathlib
+ import enum

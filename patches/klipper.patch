@@ -1,0 +1,1694 @@
+diff --git a/klippy/chelper/__init__.py b/klippy/chelper/__init__.py
+index 0494114c..0512911d 100644
+--- a/klippy/chelper/__init__.py
++++ b/klippy/chelper/__init__.py
+@@ -24,6 +24,12 @@ SOURCE_FILES = [
+     'kin_extruder.c', 'kin_shaper.c', 'kin_idex.c', 'kin_generic.c'
+ ]
+ DEST_LIB = "c_helper.so"
++if os.name == 'nt':
++    # Windows: build a DLL with MinGW-w64 (no LTO, all symbols exported)
++    COMPILE_ARGS = ("-Wall -g -O2 -shared -static -D__USE_MINGW_ANSI_STDIO=1"
++                    " -Wl,--export-all-symbols -o %s %s -lwinmm -lpthread")
++    DEST_LIB = "c_helper.dll"
++    SOURCE_FILES = SOURCE_FILES + ['c_helper_win.def']
+ OTHER_FILES = [
+     'list.h', 'serialqueue.h', 'stepcompress.h', 'steppersync.h',
+     'itersolve.h', 'pyhelper.h', 'trapq.h', 'pollreactor.h', 'msgblock.h'
+@@ -285,11 +291,18 @@ def check_build_c_library():
+     srcfiles = get_abs_files(srcdir, SOURCE_FILES)
+     ofiles = get_abs_files(srcdir, OTHER_FILES)
+     destlib = get_abs_files(srcdir, [DEST_LIB])[0]
++    if (os.name == 'nt' and os.path.exists(destlib)
++        and not os.environ.get('KLIPPER_REBUILD_CHELPER')):
++        # Windows: use the prebuilt DLL (file times are unreliable after
++        # unpacking an archive and a compiler is usually not installed)
++        return destlib
+     if not check_build_code(srcfiles+ofiles+[__file__], destlib):
+         # Code already built
+         return destlib
+     # Select command line options
+-    if check_gcc_option(SSE_FLAGS):
++    if os.name == 'nt':
++        cmd = "%s %s" % (GCC_CMD, COMPILE_ARGS)
++    elif check_gcc_option(SSE_FLAGS):
+         cmd = "%s %s %s" % (GCC_CMD, SSE_FLAGS, COMPILE_ARGS)
+     else:
+         cmd = "%s %s" % (GCC_CMD, COMPILE_ARGS)
+@@ -298,6 +311,8 @@ def check_build_c_library():
+     tempdestlib = get_abs_files(srcdir, ["_temp_" + DEST_LIB])[0]
+     do_build_code(cmd % (tempdestlib, ' '.join(srcfiles)))
+     # Rename from temporary file to final file name
++    if os.name == 'nt' and os.path.exists(destlib):
++        os.remove(destlib)
+     os.rename(tempdestlib, destlib)
+     return destlib
+ 
+diff --git a/klippy/chelper/c_helper_win.def b/klippy/chelper/c_helper_win.def
+new file mode 100644
+index 00000000..d63051df
+--- /dev/null
++++ b/klippy/chelper/c_helper_win.def
+@@ -0,0 +1,5 @@
++; Extra exports for the Windows build of c_helper.dll.  Klippy calls
++; free() through the helper library (on Linux dlsym() finds the C
++; library's free); forward it to the C runtime used by this DLL.
++EXPORTS
++    free = msvcrt.free
+diff --git a/klippy/chelper/pollreactor.c b/klippy/chelper/pollreactor.c
+index eb12e5a8..d43a4120 100644
+--- a/klippy/chelper/pollreactor.c
++++ b/klippy/chelper/pollreactor.c
+@@ -4,9 +4,24 @@
+ //
+ // This file may be distributed under the terms of the GNU GPLv3 license.
+ 
+-#include <fcntl.h> // fcntl
+ #include <math.h> // ceil
++#ifdef _WIN32
++// Windows: "file descriptors" registered with the pollreactor are
++// waitable HANDLEs (events) and the reactor waits on them with
++// WaitForMultipleObjects().
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h> // WaitForMultipleObjects
++#include <stdint.h> // intptr_t
++struct pollfd {
++    intptr_t fd;
++    short events, revents;
++};
++#define POLLIN  0x0001
++#define POLLHUP 0x0010
++#else
++#include <fcntl.h> // fcntl
+ #include <poll.h> // poll
++#endif
+ #include <stdlib.h> // malloc
+ #include <string.h> // memset
+ #include "pollreactor.h" // pollreactor_alloc
+@@ -124,6 +139,51 @@ pollreactor_check_timers(struct pollreactor *pr, double eventtime, int busy)
+     return timeout < 1. ? 1 : (timeout > 1000. ? 1000 : (int)timeout);
+ }
+ 
++#ifdef _WIN32
++// Repeatedly check for timer and handle events and invoke their callbacks
++void
++pollreactor_run(struct pollreactor *pr)
++{
++    HANDLE handles[MAXIMUM_WAIT_OBJECTS];
++    int handle_pos[MAXIMUM_WAIT_OBJECTS];
++    double eventtime = get_monotonic();
++    int busy = 1;
++    while (! pr->must_exit) {
++        int timeout = pollreactor_check_timers(pr, eventtime, busy);
++        busy = 0;
++        // Gather the handles to wait on (write-only entries are skipped)
++        int i, count = 0;
++        for (i=0; i<pr->num_fds && count<MAXIMUM_WAIT_OBJECTS; i++) {
++            if (!(pr->fds[i].events & POLLIN) || !pr->fds[i].fd)
++                continue;
++            handles[count] = (HANDLE)pr->fds[i].fd;
++            handle_pos[count] = i;
++            count++;
++        }
++        DWORD ret = WAIT_TIMEOUT;
++        if (count)
++            ret = WaitForMultipleObjects(count, handles, FALSE, timeout);
++        else
++            Sleep(timeout);
++        eventtime = get_monotonic();
++        if (ret < WAIT_OBJECT_0 + count) {
++            busy = 1;
++            // WaitForMultipleObjects() reports the lowest signaled
++            // handle - check the others too (like poll() does)
++            int first = ret - WAIT_OBJECT_0;
++            pr->fd_callbacks[handle_pos[first]](pr->callback_data, eventtime);
++            for (i=first+1; i<count && !pr->must_exit; i++)
++                if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0)
++                    pr->fd_callbacks[handle_pos[i]](pr->callback_data
++                                                    , eventtime);
++        } else if (ret == WAIT_FAILED) {
++            errorf("WaitForMultipleObjects failed (error %lu)"
++                   , (unsigned long)GetLastError());
++            pr->must_exit = 1;
++        }
++    }
++}
++#else
+ // Repeatedly check for timer and fd events and invoke their callbacks
+ void
+ pollreactor_run(struct pollreactor *pr)
+@@ -147,6 +207,7 @@ pollreactor_run(struct pollreactor *pr)
+         }
+     }
+ }
++#endif
+ 
+ // Request that a currently running pollreactor_run() loop exit
+ void
+@@ -165,6 +226,9 @@ pollreactor_is_exit(struct pollreactor *pr)
+ int
+ fd_set_non_blocking(int fd)
+ {
++#ifdef _WIN32
++    return 0; // Windows handles use overlapped I/O instead
++#else
+     int flags = fcntl(fd, F_GETFL);
+     if (flags < 0) {
+         report_errno("fcntl getfl", flags);
+@@ -176,4 +240,5 @@ fd_set_non_blocking(int fd)
+         return -1;
+     }
+     return 0;
++#endif
+ }
+diff --git a/klippy/chelper/pyhelper.c b/klippy/chelper/pyhelper.c
+index 8d4e4ee8..3618fee7 100644
+--- a/klippy/chelper/pyhelper.c
++++ b/klippy/chelper/pyhelper.c
+@@ -10,10 +10,32 @@
+ #include <stdio.h> // fprintf
+ #include <string.h> // strerror
+ #include <time.h> // struct timespec
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h> // QueryPerformanceCounter
++#else
+ #include <sys/prctl.h>  // prctl
++#endif
+ #include "compiler.h" // __visible
+ #include "pyhelper.h" // get_monotonic
+ 
++#ifdef _WIN32
++// Windows: QueryPerformanceCounter is monotonic and (like
++// CLOCK_MONOTONIC_RAW) is not slewed by time synchronization.
++double __visible
++get_monotonic(void)
++{
++    static double inv_freq;
++    LARGE_INTEGER count;
++    if (!inv_freq) {
++        LARGE_INTEGER freq;
++        QueryPerformanceFrequency(&freq);
++        inv_freq = 1. / (double)freq.QuadPart;
++    }
++    QueryPerformanceCounter(&count);
++    return (double)count.QuadPart * inv_freq;
++}
++#else
+ // Return the monotonic system time as a double
+ double __visible
+ get_monotonic(void)
+@@ -26,6 +48,7 @@ get_monotonic(void)
+     }
+     return (double)ts.tv_sec + (double)ts.tv_nsec * .000000001;
+ }
++#endif
+ 
+ // Fill a 'struct timespec' with a system time stored in a double
+ struct timespec
+@@ -98,5 +121,9 @@ dump_string(char *outbuf, int outbuf_size, char *inbuf, int inbuf_size)
+ int __visible
+ set_thread_name(char name[16])
+ {
++#ifdef _WIN32
++    return 0; // Thread names are only a debugging aid
++#else
+     return prctl(PR_SET_NAME, name);
++#endif
+ }
+diff --git a/klippy/chelper/serialqueue.c b/klippy/chelper/serialqueue.c
+index c2321720..9aebc325 100644
+--- a/klippy/chelper/serialqueue.c
++++ b/klippy/chelper/serialqueue.c
+@@ -12,7 +12,17 @@
+ // clock times, prioritizes commands, and handles retransmissions.  A
+ // background thread is launched to do this work and minimize latency.
+ 
++#ifdef _WIN32
++// Windows: the serial port is a HANDLE opened for overlapped I/O, the
++// wakeup pipe is an event, and CAN bus (socketcan) is not available.
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h> // ReadFile
++#include <mmsystem.h> // timeBeginPeriod
++#else
+ #include <linux/can.h> // // struct can_frame
++#include <termios.h> // tcflush
++#include <unistd.h> // pipe
++#endif
+ #include <math.h> // fabs
+ #include <pthread.h> // pthread_mutex_lock
+ #include <stddef.h> // offsetof
+@@ -20,8 +30,6 @@
+ #include <stdio.h> // snprintf
+ #include <stdlib.h> // malloc
+ #include <string.h> // memset
+-#include <termios.h> // tcflush
+-#include <unistd.h> // pipe
+ #include "compiler.h" // __visible
+ #include "list.h" // list_add_tail
+ #include "msgblock.h" // message_alloc
+@@ -90,6 +98,11 @@ struct serialqueue {
+     struct list_head old_sent;
+     // Stats
+     uint32_t bytes_write, bytes_read, bytes_retransmit, bytes_invalid;
++#ifdef _WIN32
++    // Windows serial port state
++    HANDLE serial_handle, wake_event, io_event;
++    int read_got;
++#endif
+ };
+ 
+ #define SQPF_SERIAL 0
+@@ -98,7 +111,12 @@ struct serialqueue {
+ 
+ #define SQPT_RETRANSMIT 0
+ #define SQPT_COMMAND    1
++#ifdef _WIN32
++#define SQPT_WINPOLL    2
++#define SQPT_NUM        3
++#else
+ #define SQPT_NUM        2
++#endif
+ 
+ #define SQT_UART 'u'
+ #define SQT_CAN 'c'
+@@ -163,11 +181,80 @@ receive_append_wake(struct receiver *receiver, struct list_head *msgs)
+ static void
+ kick_bg_thread(struct serialqueue *sq)
+ {
++#ifdef _WIN32
++    if (!SetEvent(sq->wake_event))
++        errorf("SetEvent failed (error %lu)", (unsigned long)GetLastError());
++#else
+     int ret = write(sq->transmit_requests.pipe_fds[1], ".", 1);
+     if (ret < 0)
+         report_errno("pipe write", ret);
++#endif
++}
++
++#ifdef _WIN32
++// Windows: the serial port is polled (see win_poll_event) - only bytes
++// already queued by the driver are read, so reads never block.  Event
++// driven reads would need either the "MAXDWORD/MAXDWORD/constant" read
++// timeouts or WaitCommEvent(), and support for both varies between
++// USB serial drivers (and emulators).
++#define WIN_POLL_TIME 0.001
++
++// Run an overlapped operation on the serial port and wait for it
++static int
++win_io(struct serialqueue *sq, int is_write, void *buf, int len)
++{
++    DWORD count = 0;
++    if (sq->serial_fd_type == SQT_DEBUGFILE) {
++        // Regular file opened without FILE_FLAG_OVERLAPPED
++        if (!WriteFile(sq->serial_handle, buf, len, &count, NULL))
++            return -1;
++        return count;
++    }
++    OVERLAPPED ov;
++    memset(&ov, 0, sizeof(ov));
++    ov.hEvent = sq->io_event;
++    BOOL ok = (is_write ? WriteFile(sq->serial_handle, buf, len, NULL, &ov)
++               : ReadFile(sq->serial_handle, buf, len, NULL, &ov));
++    if (!ok && GetLastError() != ERROR_IO_PENDING)
++        return -1;
++    if (!GetOverlappedResult(sq->serial_handle, &ov, &count, TRUE))
++        return -1;
++    return count;
+ }
+ 
++// Windows 11 may stop honoring timeBeginPeriod() and may run a process
++// in "efficiency mode" while its console window is minimized or hidden.
++// Opt out of both (the call is simply unavailable on older versions).
++static void
++win_disable_power_throttling(void)
++{
++    struct {
++        ULONG Version, ControlMask, StateMask;
++    } state = {
++        1,              // PROCESS_POWER_THROTTLING_CURRENT_VERSION
++        0x1 | 0x4,      // EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION
++        0               // ... both disabled
++    };
++    typedef BOOL (WINAPI *spi_func)(HANDLE, int, LPVOID, DWORD);
++    spi_func spi = (spi_func)(void*)GetProcAddress(
++        GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation");
++    if (spi)
++        spi(GetCurrentProcess(), 4 /* ProcessPowerThrottling */
++            , &state, sizeof(state));
++}
++
++// Write data to the serial port (or debug file) handle
++static int
++win_write(struct serialqueue *sq, void *buf, int buflen)
++{
++    int ret = win_io(sq, 1, buf, buflen);
++    if (ret < 0)
++        errorf("Serial write failed (error %lu)"
++               , (unsigned long)GetLastError());
++    return ret;
++}
++#endif
++
+ // Minimum number of bits in a canbus message
+ #define CANBUS_PACKET_BITS ((1 + 11 + 3 + 4) + (16 + 2 + 7 + 3))
+ #define CANBUS_IFS_BITS 4
+@@ -328,6 +415,7 @@ static void
+ input_event(struct serialqueue *sq, double eventtime)
+ {
+     if (sq->serial_fd_type == SQT_CAN) {
++#ifndef _WIN32
+         struct can_frame cf;
+         int ret = read(sq->serial_fd, &cf, sizeof(cf));
+         if (ret <= 0) {
+@@ -339,9 +427,15 @@ input_event(struct serialqueue *sq, double eventtime)
+             return;
+         memcpy(&sq->input_buf[sq->input_pos], cf.data, cf.can_dlc);
+         sq->input_pos += cf.can_dlc;
++#endif
+     } else {
++#ifdef _WIN32
++        // Data was already placed in input_buf by win_poll_event()
++        int ret = sq->read_got;
++#else
+         int ret = read(sq->serial_fd, &sq->input_buf[sq->input_pos]
+                        , sizeof(sq->input_buf) - sq->input_pos);
++#endif
+         if (ret <= 0) {
+             if(ret < 0)
+                 report_errno("read", ret);
+@@ -373,14 +467,55 @@ input_event(struct serialqueue *sq, double eventtime)
+     }
+ }
+ 
++#ifdef _WIN32
++// Timer callback that polls the serial port for new data
++static double
++win_poll_event(struct serialqueue *sq, double eventtime)
++{
++    for (;;) {
++        // Only read what is already queued so ReadFile() never waits
++        DWORD errors = 0;
++        COMSTAT cs;
++        if (!ClearCommError(sq->serial_handle, &errors, &cs)) {
++            errorf("Serial port error (error %lu)"
++                   , (unsigned long)GetLastError());
++            pollreactor_do_exit(sq->pr);
++            return PR_NEVER;
++        }
++        int avail = sizeof(sq->input_buf) - sq->input_pos;
++        if (!cs.cbInQue)
++            break;
++        if (cs.cbInQue < avail)
++            avail = cs.cbInQue;
++        int ret = win_io(sq, 0, &sq->input_buf[sq->input_pos], avail);
++        if (ret < 0) {
++            errorf("Serial read failed (error %lu)"
++                   , (unsigned long)GetLastError());
++            pollreactor_do_exit(sq->pr);
++            return PR_NEVER;
++        }
++        if (!ret)
++            break;
++        sq->read_got = ret;
++        input_event(sq, eventtime);
++        sq->read_got = 0;
++        if (pollreactor_is_exit(sq->pr))
++            return PR_NEVER;
++    }
++    return eventtime + WIN_POLL_TIME;
++}
++#endif
++
+ // Callback for input activity on the pipe fd (wakes command_event)
+ static void
+ kick_event(struct serialqueue *sq, double eventtime)
+ {
++#ifndef _WIN32
+     char dummy[4096];
+     int ret = read(sq->transmit_requests.pipe_fds[0], dummy, sizeof(dummy));
+     if (ret < 0)
+         report_errno("pipe read", ret);
++#endif
+     pollreactor_update_timer(sq->pr, SQPT_COMMAND, PR_NOW);
+ }
+ 
+@@ -389,11 +524,16 @@ static void
+ do_write(struct serialqueue *sq, void *buf, int buflen)
+ {
+     if (sq->serial_fd_type != SQT_CAN) {
++#ifdef _WIN32
++        win_write(sq, buf, buflen);
++#else
+         int ret = write(sq->serial_fd, buf, buflen);
+         if (ret < 0)
+             report_errno("write", ret);
++#endif
+         return;
+     }
++#ifndef _WIN32
+     // Write to CAN fd
+     struct can_frame cf;
+     while (buflen) {
+@@ -417,6 +557,7 @@ do_write(struct serialqueue *sq, void *buf, int buflen)
+         buf += size;
+         buflen -= size;
+     }
++#endif
+ }
+ 
+ // Callback timer for when a retransmit should be done
+@@ -424,9 +565,13 @@ static double
+ retransmit_event(struct serialqueue *sq, double eventtime)
+ {
+     if (sq->serial_fd_type == SQT_UART) {
++#ifdef _WIN32
++        PurgeComm(sq->serial_handle, PURGE_TXCLEAR);
++#else
+         int ret = tcflush(sq->serial_fd, TCOFLUSH);
+         if (ret < 0)
+             report_errno("tcflush", ret);
++#endif
+     }
+ 
+     pthread_mutex_lock(&sq->lock);
+@@ -716,6 +861,53 @@ serialqueue_alloc(int serial_fd, char serial_fd_type, int client_id
+     strncpy(sq->name, name, sizeof(sq->name));
+     sq->name[sizeof(sq->name)-1] = '\0';
+ 
++#ifdef _WIN32
++    int ret = -1;
++    if (serial_fd_type == SQT_CAN) {
++        errorf("CAN bus is not supported on Windows");
++        goto fail;
++    }
++    static int timer_resolution_set;
++    if (!timer_resolution_set) {
++        // Request 1ms scheduler resolution for low wakeup latency
++        timeBeginPeriod(1);
++        win_disable_power_throttling();
++        timer_resolution_set = 1;
++    }
++    // serial_fd is a Win32 HANDLE (handle values always fit in 32 bits)
++    sq->serial_handle = (HANDLE)(intptr_t)serial_fd;
++    sq->wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
++    sq->io_event = CreateEventW(NULL, TRUE, FALSE, NULL);
++    if (!sq->wake_event || !sq->io_event) {
++        errorf("CreateEvent failed (error %lu)"
++               , (unsigned long)GetLastError());
++        goto fail;
++    }
++    if (serial_fd_type == SQT_UART) {
++        // Reads return immediately with whatever data is available;
++        // writes give up after 1s if the port stalls.
++        COMMTIMEOUTS ct;
++        memset(&ct, 0, sizeof(ct));
++        ct.ReadIntervalTimeout = MAXDWORD;
++        ct.WriteTotalTimeoutConstant = 1000;
++        if (!SetCommTimeouts(sq->serial_handle, &ct)) {
++            errorf("SetCommTimeouts failed (error %lu)"
++                   , (unsigned long)GetLastError());
++            goto fail;
++        }
++    }
++
++    // Reactor setup
++    sq->pr = pollreactor_alloc(SQPF_NUM, SQPT_NUM, sq);
++    pollreactor_add_fd(sq->pr, SQPF_SERIAL, 0, input_event, 1);
++    pollreactor_add_fd(sq->pr, SQPF_PIPE, (intptr_t)sq->wake_event
++                       , kick_event, 0);
++    pollreactor_add_timer(sq->pr, SQPT_RETRANSMIT, retransmit_event);
++    pollreactor_add_timer(sq->pr, SQPT_COMMAND, command_event);
++    pollreactor_add_timer(sq->pr, SQPT_WINPOLL, win_poll_event);
++    if (serial_fd_type == SQT_UART)
++        pollreactor_update_timer(sq->pr, SQPT_WINPOLL, PR_NOW);
++#else
+     int ret = pipe(sq->transmit_requests.pipe_fds);
+     if (ret)
+         goto fail;
+@@ -731,6 +923,7 @@ serialqueue_alloc(int serial_fd, char serial_fd_type, int client_id
+     fd_set_non_blocking(serial_fd);
+     fd_set_non_blocking(sq->transmit_requests.pipe_fds[0]);
+     fd_set_non_blocking(sq->transmit_requests.pipe_fds[1]);
++#endif
+ 
+     // Retransmit setup
+     sq->send_seq = 1;
+@@ -828,8 +1021,13 @@ serialqueue_free(struct serialqueue *sq)
+     pthread_mutex_unlock(&sq->transmit_requests.lock);
+     pthread_mutex_unlock(&sq->lock);
+     pollreactor_free(sq->pr);
++#ifdef _WIN32
++    CloseHandle(sq->wake_event);
++    CloseHandle(sq->io_event);
++#else
+     close(sq->transmit_requests.pipe_fds[0]);
+     close(sq->transmit_requests.pipe_fds[1]);
++#endif
+     free(sq);
+ }
+ 
+diff --git a/klippy/configfile.py b/klippy/configfile.py
+index 6091d78c..141043bb 100644
+--- a/klippy/configfile.py
++++ b/klippy/configfile.py
+@@ -5,6 +5,10 @@
+ # This file may be distributed under the terms of the GNU GPLv3 license.
+ import sys, os, glob, re, time, logging, configparser, io
+ 
++IS_WINDOWS = (os.name == 'nt')
++if IS_WINDOWS:
++    import wincompat
++
+ error = configparser.Error
+ 
+ 
+@@ -139,6 +143,8 @@ class ConfigWrapper:
+ ######################################################################
+ 
+ class ConfigFileReader:
++    def __init__(self):
++        self.compat_warnings = []
+     def read_config_file(self, filename):
+         try:
+             f = open(filename, 'r')
+@@ -182,11 +188,31 @@ class ConfigFileReader:
+                          visited):
+         dirname = os.path.dirname(source_filename)
+         include_spec = include_spec.strip()
++        if IS_WINDOWS:
++            include_spec = (wincompat.map_linux_path(include_spec)
++                            or include_spec)
+         include_glob = os.path.join(dirname, include_spec)
+         include_filenames = glob.glob(include_glob)
+         if not include_filenames and not glob.has_magic(include_glob):
+-            # Empty set is OK if wildcard but not for direct file reference
+-            raise error("Include file '%s' does not exist" % (include_glob,))
++            if IS_WINDOWS:
++                # Config from Linux: use the bundled client macros for
++                # mainsail.cfg / fluidd.cfg, skip other missing files
++                repl = wincompat.missing_include(include_spec)
++                if repl is not None:
++                    msg = ("Windows: include file '%s' not found - using"
++                           " the bundled %s" % (include_spec,
++                                                os.path.basename(repl)))
++                    include_filenames = [repl]
++                else:
++                    msg = ("Windows: include file '%s' does not exist -"
++                           " skipped" % (include_glob,))
++                if msg not in self.compat_warnings:
++                    self.compat_warnings.append(msg)
++                logging.warning(msg)
++            else:
++                # Empty set is OK if wildcard but not for direct file reference
++                raise error("Include file '%s' does not exist"
++                            % (include_glob,))
+         include_filenames.sort()
+         for include_filename in include_filenames:
+             include_data = self.read_config_file(include_filename)
+@@ -239,6 +265,7 @@ AUTOSAVE_HEADER = """
+ class ConfigAutoSave:
+     def __init__(self, printer):
+         self.printer = printer
++        self.compat_warnings = []
+         self.fileconfig = None
+         self.status_save_pending = {}
+         self.save_config_pending = False
+@@ -304,6 +331,10 @@ class ConfigAutoSave:
+         self.fileconfig = cfgrdr.build_fileconfig(autosave_data, filename)
+         cfgrdr.append_fileconfig(regular_fileconfig,
+                                  autosave_data, '*AUTOSAVE*')
++        self.compat_warnings = list(cfgrdr.compat_warnings)
++        if IS_WINDOWS:
++            self.compat_warnings += wincompat.adapt_fileconfig(
++                regular_fileconfig)
+         return regular_fileconfig, self.fileconfig
+     def get_status(self, eventtime):
+         return {'save_config_pending': self.save_config_pending,
+@@ -389,7 +420,8 @@ class ConfigAutoSave:
+         logging.info("SAVE_CONFIG to '%s' (backup in '%s')",
+                      cfgname, backup_name)
+         try:
+-            f = open(temp_name, 'w')
++            # Linux line endings also on Windows (config stays portable)
++            f = open(temp_name, 'w', newline='\n')
+             f.write(data)
+             f.close()
+             os.rename(cfgname, backup_name)
+@@ -429,9 +461,16 @@ class ConfigValidate:
+         valid_sections = { s: 1 for s, o in self.printer.lookup_objects() }
+         valid_sections.update({ s: 1 for s, o in access_tracking })
+         # Validate that there are no undefined parameters in the config file
++        skipped = []
+         for section_name in fileconfig.sections():
+             section = section_name.lower()
+             if section not in valid_sections:
++                if IS_WINDOWS and not any(s == section
++                                          for s, o in access_tracking):
++                    # Module not in this Klipper (eg, gcode_shell_command
++                    # added on Linux by KIAUH): skip it with a warning
++                    skipped.append(section_name)
++                    continue
+                 raise error("Section '%s' is not a valid config section"
+                             % (section,))
+             for option in fileconfig.options(section_name):
+@@ -444,6 +483,7 @@ class ConfigValidate:
+         # Clear tracking state
+         self.access_tracking.clear()
+         self.autosave_options.clear()
++        return skipped
+     def _build_status_settings(self):
+         self.status_settings = {}
+         for (section, option), value in self.access_tracking.items():
+@@ -486,7 +526,14 @@ class PrinterConfig:
+                  "======================="]
+         self.printer.set_rollover_info("config", "\n".join(lines))
+     def check_unused_options(self, config):
+-        self.validate.check_unused(config.fileconfig)
++        skipped = self.validate.check_unused(config.fileconfig)
++        for msg in self.autosave.compat_warnings:
++            self.runtime_warning(msg)
++        if skipped:
++            self.runtime_warning(
++                "Windows: skipped config sections of modules that this"
++                " Klipper does not have: %s"
++                % (", ".join("[%s]" % (s,) for s in skipped),))
+     # Deprecation warnings
+     def _add_deprecated(self, data):
+         key = tuple(list(data.items()))
+diff --git a/klippy/extras/adxl345.py b/klippy/extras/adxl345.py
+index 1e78d4e9..cf62fd89 100644
+--- a/klippy/extras/adxl345.py
++++ b/klippy/extras/adxl345.py
+@@ -4,6 +4,7 @@
+ #
+ # This file may be distributed under the terms of the GNU GPLv3 license.
+ import logging, time, collections, multiprocessing, os
++import util
+ from . import bus, bulk_sensor
+ 
+ # ADXL345 registers
+@@ -99,9 +100,7 @@ class AccelQueryHelper:
+                 f.write("%.6f,%.6f,%.6f,%.6f\n" % (
+                     t, accel_x, accel_y, accel_z))
+             f.close()
+-        write_proc = multiprocessing.Process(target=write_impl)
+-        write_proc.daemon = True
+-        write_proc.start()
++        write_proc = util.start_background_job(write_impl)
+ 
+ # Helper class for G-Code commands
+ class AccelCommandHelper:
+diff --git a/klippy/extras/shaper_calibrate.py b/klippy/extras/shaper_calibrate.py
+index 75db6515..34b84608 100644
+--- a/klippy/extras/shaper_calibrate.py
++++ b/klippy/extras/shaper_calibrate.py
+@@ -4,6 +4,7 @@
+ #
+ # This file may be distributed under the terms of the GNU GPLv3 license.
+ import collections, importlib, logging, math, multiprocessing, traceback
++import util
+ shaper_defs = importlib.import_module('.shaper_defs', 'extras')
+ 
+ MIN_FREQ = 5.
+@@ -96,9 +97,7 @@ class ShaperCalibrate:
+                 child_conn.send((False, res))
+             child_conn.close()
+         # Start a process to perform the calculation
+-        calc_proc = multiprocessing.Process(target=wrapper)
+-        calc_proc.daemon = True
+-        calc_proc.start()
++        calc_proc = util.start_background_job(wrapper)
+         # Wait for the process to finish
+         reactor = self.printer.get_reactor()
+         gcode = self.printer.lookup_object("gcode")
+diff --git a/klippy/extras/statistics.py b/klippy/extras/statistics.py
+index ad694c83..fcea4409 100644
+--- a/klippy/extras/statistics.py
++++ b/klippy/extras/statistics.py
+@@ -28,7 +28,8 @@ class PrinterSysStats:
+         self.last_process_time = ptime
+         if pdiff > 0.:
+             self.total_process_time += pdiff
+-        self.last_load_avg = os.getloadavg()[0]
++        if hasattr(os, 'getloadavg'):
++            self.last_load_avg = os.getloadavg()[0]
+         msg = "sysload=%.2f cputime=%.3f" % (self.last_load_avg,
+                                              self.total_process_time)
+         # Get available system memory
+diff --git a/klippy/extras/virtual_sdcard.py b/klippy/extras/virtual_sdcard.py
+index 01489ebe..c7a40135 100644
+--- a/klippy/extras/virtual_sdcard.py
++++ b/klippy/extras/virtual_sdcard.py
+@@ -87,6 +87,9 @@ class VirtualSD:
+                         continue
+                     full_path = os.path.join(root, name)
+                     r_path = full_path[len(self.sdcard_dirname) + 1:]
++                    if os.sep != '/':
++                        # Windows: report paths with forward slashes
++                        r_path = r_path.replace(os.sep, '/')
+                     size = os.path.getsize(full_path)
+                     flist.append((r_path, size))
+             return sorted(flist, key=lambda f: f[0].lower())
+diff --git a/klippy/extras/windows_sleep.py b/klippy/extras/windows_sleep.py
+new file mode 100644
+index 00000000..295eaeac
+--- /dev/null
++++ b/klippy/extras/windows_sleep.py
+@@ -0,0 +1,90 @@
++# Keep Windows from going to sleep while the printer is active
++#
++# Copyright (C) 2026  The Klipper for Windows contributors
++#
++# This file may be distributed under the terms of the GNU GPLv3 license.
++#
++# Loaded automatically by klippy.py on Windows.  The PC must not sleep
++# while a print is running (the USB link to the MCU would be lost), so
++# system sleep is blocked while the toolhead is "Printing" or "Ready"
++# (heaters may be on) and while a print job is running or paused.  When
++# the printer goes "Idle" (idle_timeout) sleep is allowed again.  The
++# display is still allowed to turn off.
++import logging, ctypes
++
++ES_CONTINUOUS = 0x80000000
++ES_SYSTEM_REQUIRED = 0x00000001
++CHECK_INTERVAL = 5.
++
++class WindowsSleep:
++    def __init__(self, config):
++        self.printer = config.get_printer()
++        self.reactor = self.printer.get_reactor()
++        self.blocked = False
++        self.check_timer = None
++        try:
++            kernel32 = ctypes.WinDLL('kernel32')
++            self.set_state = kernel32.SetThreadExecutionState
++            self.set_state.restype = ctypes.c_uint32
++            self.set_state.argtypes = [ctypes.c_uint32]
++        except Exception:
++            logging.exception("windows_sleep: SetThreadExecutionState"
++                              " is not available")
++            return
++        self.printer.register_event_handler("klippy:ready", self._handle_ready)
++        self.printer.register_event_handler("klippy:shutdown", self._release)
++        self.printer.register_event_handler("klippy:disconnect",
++                                            self._handle_disconnect)
++        for evt in ["idle_timeout:printing", "idle_timeout:ready",
++                    "idle_timeout:idle"]:
++            self.printer.register_event_handler(evt, self._handle_idle_event)
++    def _handle_ready(self):
++        self.check_timer = self.reactor.register_timer(self._check_event,
++                                                       self.reactor.NOW)
++    def _handle_idle_event(self, print_time):
++        self._update(self.reactor.monotonic())
++    def _handle_disconnect(self):
++        if self.check_timer is not None:
++            self.reactor.unregister_timer(self.check_timer)
++            self.check_timer = None
++        self._release()
++    def _is_active(self, eventtime):
++        if self.printer.is_shutdown():
++            return False
++        idle_timeout = self.printer.lookup_object('idle_timeout', None)
++        if idle_timeout is not None:
++            if idle_timeout.get_status(eventtime)['state'] != "Idle":
++                return True
++        print_stats = self.printer.lookup_object('print_stats', None)
++        if print_stats is not None:
++            state = print_stats.get_status(eventtime)['state']
++            if state in ("printing", "paused"):
++                return True
++        return False
++    def _set_blocked(self, blocked):
++        if blocked == self.blocked:
++            return
++        flags = ES_CONTINUOUS
++        if blocked:
++            flags |= ES_SYSTEM_REQUIRED
++        if not self.set_state(flags):
++            logging.info("windows_sleep: SetThreadExecutionState failed")
++            return
++        self.blocked = blocked
++        if blocked:
++            logging.info("Windows: system sleep blocked (printer active)")
++        else:
++            logging.info("Windows: system sleep allowed again")
++    def _update(self, eventtime):
++        try:
++            self._set_blocked(self._is_active(eventtime))
++        except Exception:
++            logging.exception("windows_sleep update")
++    def _check_event(self, eventtime):
++        self._update(eventtime)
++        return eventtime + CHECK_INTERVAL
++    def _release(self):
++        self._set_blocked(False)
++
++def load_config(config):
++    return WindowsSleep(config)
+diff --git a/klippy/gcode.py b/klippy/gcode.py
+index f18bde12..81550593 100644
+--- a/klippy/gcode.py
++++ b/klippy/gcode.py
+@@ -399,7 +399,7 @@ class GCodeIO:
+         self.is_fileinput = not not printer.get_start_args().get("debuginput")
+         self.pipe_is_active = True
+         self.fd_handle = None
+-        if not self.is_fileinput:
++        if not self.is_fileinput and self.fd is not None:
+             self.gcode.register_output_handler(self._respond_raw)
+             self.fd_handle = self.reactor.register_fd(self.fd,
+                                                       self._process_data)
+diff --git a/klippy/klippy.py b/klippy/klippy.py
+index bead2046..f4f91508 100644
+--- a/klippy/klippy.py
++++ b/klippy/klippy.py
+@@ -123,6 +123,9 @@ class Printer:
+             self.load_object(config, section_config.get_name(), None)
+         for m in [toolhead]:
+             m.add_printer_objects(config)
++        if util.IS_WINDOWS:
++            # Keep the PC from sleeping while the printer is active
++            self.load_object(config, 'windows_sleep')
+         # Validate that there are no undefined parameters in the config file
+         pconfig.check_unused_options(config)
+     def _connect(self, eventtime):
+diff --git a/klippy/mathutil.py b/klippy/mathutil.py
+index 7adf9aa5..bf0f11b3 100644
+--- a/klippy/mathutil.py
++++ b/klippy/mathutil.py
+@@ -5,6 +5,7 @@
+ #
+ # This file may be distributed under the terms of the GNU GPLv3 license.
+ import operator, math, logging, multiprocessing, traceback
++import util
+ import queuelogger
+ 
+ 
+@@ -63,9 +64,7 @@ def background_coordinate_descent(printer, adj_params, params, error_func):
+         child_conn.send((False, res))
+         child_conn.close()
+     # Start a process to perform the calculation
+-    calc_proc = multiprocessing.Process(target=wrapper)
+-    calc_proc.daemon = True
+-    calc_proc.start()
++    calc_proc = util.start_background_job(wrapper)
+     # Wait for the process to finish
+     reactor = printer.get_reactor()
+     gcode = printer.lookup_object("gcode")
+diff --git a/klippy/queuelogger.py b/klippy/queuelogger.py
+index 6fcae185..b8228529 100644
+--- a/klippy/queuelogger.py
++++ b/klippy/queuelogger.py
+@@ -3,7 +3,7 @@
+ # Copyright (C) 2016-2019  Kevin O'Connor <kevin@koconnor.net>
+ #
+ # This file may be distributed under the terms of the GNU GPLv3 license.
+-import logging, logging.handlers, threading, queue, time
++import logging, logging.handlers, threading, queue, time, os
+ 
+ # Class to forward all messages through a queue to a background thread
+ class QueueHandler(logging.Handler):
+@@ -77,6 +77,9 @@ def setup_bg_logging(filename, debuglevel):
+ 
+ def clear_bg_logging():
+     global MainQueueHandler
++    if os.name == 'nt':
++        # Background jobs run in threads of this process on Windows
++        return
+     if MainQueueHandler is not None:
+         root = logging.getLogger()
+         root.removeHandler(MainQueueHandler)
+diff --git a/klippy/reactor.py b/klippy/reactor.py
+index 3ba351b6..ceda8356 100644
+--- a/klippy/reactor.py
++++ b/klippy/reactor.py
+@@ -439,9 +439,87 @@ class EPollReactor(SelectReactor):
+     def _check_fd_activity(self, timeout):
+         return self._epoll.poll(timeout)
+ 
++class WinSelectReactor(SelectReactor):
++    # Windows: select() only works on sockets.  Async wakeups use a
++    # socket pair instead of a pipe, and non-socket fds (such as a
++    # debug input file) are treated as always ready.
++    def __init__(self):
++        SelectReactor.__init__(self)
++        self._wake_socks = None
++        self._nonsock_fds = set()
++    def register_fd(self, fd, read_callback, write_callback=None):
++        try:
++            select.select([fd], [], [], 0.)
++        except (OSError, ValueError):
++            self._nonsock_fds.add(fd)
++        return SelectReactor.register_fd(self, fd, read_callback,
++                                         write_callback)
++    def unregister_fd(self, file_handler):
++        SelectReactor.unregister_fd(self, file_handler)
++        self._nonsock_fds.discard(file_handler.fd)
++    def _check_fd_activity(self, timeout):
++        nonsock = self._nonsock_fds
++        ready = []
++        if nonsock:
++            ready = ([(fd, self._READ) for fd in self._read_fds
++                      if fd in nonsock]
++                     + [(fd, self._WRITE) for fd in self._write_fds
++                        if fd in nonsock])
++            if ready:
++                timeout = 0.
++        rfds = [fd for fd in self._read_fds if fd not in nonsock]
++        wfds = [fd for fd in self._write_fds if fd not in nonsock]
++        if not rfds and not wfds:
++            if timeout:
++                time.sleep(timeout)
++            return ready
++        res = select.select(rfds, wfds, [], timeout)
++        return (ready + [(fd, self._READ) for fd in res[0]]
++                + [(fd, self._WRITE) for fd in res[1]])
++    def _async_wake(self):
++        try:
++            self._wake_socks[1].send(b'.')
++        except (OSError, AttributeError, TypeError):
++            pass
++    def register_async_callback(self, callback, waketime=_NOW):
++        self._async_queue.put_nowait(
++            (ReactorCallback, (self, callback, waketime)))
++        self._async_wake()
++    def async_complete(self, completion, result):
++        self._async_queue.put_nowait((completion.complete, (result,)))
++        self._async_wake()
++    def _got_pipe_signal(self, eventtime):
++        try:
++            self._wake_socks[0].recv(4096)
++        except OSError:
++            pass
++        while 1:
++            try:
++                func, args = self._async_queue.get_nowait()
++            except queue.Empty:
++                break
++            func(*args)
++    def _setup_async_callbacks(self):
++        import socket
++        self._wake_socks = socket.socketpair()
++        for s in self._wake_socks:
++            s.setblocking(False)
++        self._pipe_fds = (self._wake_socks[0].fileno(),
++                          self._wake_socks[1].fileno())
++        self.register_fd(self._pipe_fds[0], self._got_pipe_signal)
++    def finalize(self):
++        wake_socks = self._wake_socks
++        self._pipe_fds = self._wake_socks = None
++        SelectReactor.finalize(self)
++        if wake_socks is not None:
++            for s in wake_socks:
++                s.close()
++
+ # Use the poll based reactor if it is available
+ try:
+     select.poll
+     Reactor = PollReactor
+ except:
+     Reactor = SelectReactor
++if os.name == 'nt':
++    Reactor = WinSelectReactor
+diff --git a/klippy/serialhdl.py b/klippy/serialhdl.py
+index adc59163..86aaacf7 100644
+--- a/klippy/serialhdl.py
++++ b/klippy/serialhdl.py
+@@ -11,6 +11,31 @@ import msgproto, chelper, util
+ class error(Exception):
+     pass
+ 
++# Return the OS level handle passed to the C serialqueue code.  On
++# Windows this is a Win32 HANDLE (pyserial opens ports for overlapped
++# I/O) instead of a file descriptor.
++def get_os_handle(dev):
++    if os.name != 'nt':
++        return dev.fileno()
++    handle = getattr(dev, '_port_handle', None)
++    if handle is not None:
++        return handle
++    import msvcrt
++    return msvcrt.get_osfhandle(dev.fileno())
++
++# Windows: accept Linux style port names (eg, in a config copied from a
++# Linux host) by looking up the matching COM port - see wincompat.py
++def resolve_windows_port(serialport, mcu_name="mcu"):
++    if os.name != 'nt' or not serialport.startswith("/dev/"):
++        return serialport
++    import wincompat
++    from serial.tools import list_ports
++    try:
++        return wincompat.find_port(serialport, mcu_name or "mcu",
++                                   list_ports.comports)
++    except ValueError as e:
++        raise serial.SerialException(str(e))
++
+ class SerialReader:
+     def __init__(self, reactor, mcu_name=""):
+         self.reactor = reactor
+@@ -87,7 +112,7 @@ class SerialReader:
+     def _start_session(self, serial_dev, serial_fd_type=b'u', client_id=0):
+         self.serial_dev = serial_dev
+         self.serialqueue = self.ffi_main.gc(
+-            self.ffi_lib.serialqueue_alloc(serial_dev.fileno(),
++            self.ffi_lib.serialqueue_alloc(get_os_handle(serial_dev),
+                                            serial_fd_type, client_id,
+                                            self.sq_name),
+             self.ffi_lib.serialqueue_free)
+@@ -118,6 +143,9 @@ class SerialReader:
+                 self.serialqueue, receive_window)
+         return True
+     def connect_canbus(self, canbus_uuid, canbus_nodeid, canbus_iface="can0"):
++        if os.name == 'nt':
++            self._error("CAN bus (canbus_uuid) is not supported on Windows"
++                        " - connect this board by USB")
+         import can # XXX
+         txid = canbus_nodeid * 2 + 256
+         filters = [{"can_id": txid+1, "can_mask": 0x7ff, "extended": False}]
+@@ -187,18 +215,26 @@ class SerialReader:
+         # Initial connection
+         logging.info("%sStarting serial connect", self.warn_prefix)
+         start_time = self.reactor.monotonic()
++        last_error = None
+         while 1:
+             if self.reactor.monotonic() > start_time + 90.:
++                if os.name == 'nt' and last_error is not None:
++                    self._error("Unable to connect: %s", last_error)
+                 self._error("Unable to connect")
+             try:
+                 serial_dev = serial.Serial(baudrate=baud, timeout=0,
+                                            exclusive=True)
+-                serial_dev.port = serialport
++                serial_dev.port = resolve_windows_port(serialport,
++                                                       self.mcu_name)
++                if serial_dev.port != serialport:
++                    logging.info("%sUsing %s for %s", self.warn_prefix,
++                                 serial_dev.port, serialport)
+                 serial_dev.rts = rts
+                 serial_dev.open()
+             except (OSError, IOError, serial.SerialException) as e:
+                 logging.warning("%sUnable to open serial port: %s",
+                              self.warn_prefix, e)
++                last_error = e
+                 self.reactor.pause(self.reactor.monotonic() + 5.)
+                 continue
+             stk500v2_leave(serial_dev, self.reactor)
+@@ -209,8 +245,8 @@ class SerialReader:
+         self.serial_dev = debugoutput
+         self.msgparser.process_identify(dictionary, decompress=False)
+         self.serialqueue = self.ffi_main.gc(
+-            self.ffi_lib.serialqueue_alloc(self.serial_dev.fileno(), b'f', 0,
+-                                           self.sq_name),
++            self.ffi_lib.serialqueue_alloc(get_os_handle(self.serial_dev),
++                                           b'f', 0, self.sq_name),
+             self.ffi_lib.serialqueue_free)
+     def set_clock_est(self, freq, conv_time, conv_clock):
+         self.ffi_lib.serialqueue_set_clock_est(
+@@ -357,7 +393,8 @@ class SerialRetryCommand:
+ # Attempt to place an AVR stk500v2 style programmer into normal mode
+ def stk500v2_leave(ser, reactor):
+     logging.debug("Starting stk500v2 leave programmer sequence")
+-    util.clear_hupcl(ser.fileno())
++    if os.name != 'nt':
++        util.clear_hupcl(ser.fileno())
+     origbaud = ser.baudrate
+     # Request a dummy speed first as this seems to help reset the port
+     ser.baudrate = 2400
+diff --git a/klippy/util.py b/klippy/util.py
+index 41f7da99..0e0c6ec3 100644
+--- a/klippy/util.py
++++ b/klippy/util.py
+@@ -3,8 +3,11 @@
+ # Copyright (C) 2016-2020  Kevin O'Connor <kevin@koconnor.net>
+ #
+ # This file may be distributed under the terms of the GNU GPLv3 license.
+-import sys, os, pty, fcntl, termios, signal, logging, json, time
++import sys, os, signal, logging, json, time
+ import subprocess, traceback, shlex
++IS_WINDOWS = (os.name == 'nt')
++if not IS_WINDOWS:
++    import pty, fcntl, termios
+ 
+ 
+ ######################################################################
+@@ -18,11 +21,16 @@ fix_sigint()
+ 
+ # Set a file-descriptor as non-blocking
+ def set_nonblock(fd):
++    if IS_WINDOWS:
++        os.set_blocking(fd, False)
++        return
+     fcntl.fcntl(fd, fcntl.F_SETFL
+                 , fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+ 
+ # Clear HUPCL flag
+ def clear_hupcl(fd):
++    if IS_WINDOWS:
++        return
+     attrs = termios.tcgetattr(fd)
+     attrs[2] = attrs[2] & ~termios.HUPCL
+     try:
+@@ -32,6 +40,9 @@ def clear_hupcl(fd):
+ 
+ # Support for creating a pseudo-tty for emulating a serial port
+ def create_pty(ptyname):
++    if IS_WINDOWS:
++        # No pseudo-tty on Windows - use the API server instead
++        return None
+     mfd, sfd = pty.openpty()
+     try:
+         os.unlink(ptyname)
+@@ -118,16 +129,37 @@ def setup_multiprocess_fork_method():
+         return
+     if sys.version_info.major >= 3 and sys.version_info.minor < 14:
+         return
++    if IS_WINDOWS:
++        # No fork() on Windows - see start_background_job()
++        return
+     import multiprocessing
+     multiprocessing.set_start_method("fork")
+ setup_multiprocess_fork_method()
+ 
++# Run 'target' in the background so it doesn't block the reactor.  A
++# forked process is used normally; Windows has no fork() (and 'spawn'
++# can't run closures) so a thread is used there instead.
++def start_background_job(target):
++    if IS_WINDOWS:
++        import threading
++        job = threading.Thread(target=target)
++    else:
++        import multiprocessing
++        job = multiprocessing.Process(target=target)
++    job.daemon = True
++    job.start()
++    return job
++
+ 
+ ######################################################################
+ # General system and software information
+ ######################################################################
+ 
+ def get_cpu_info():
++    if IS_WINDOWS:
++        import platform
++        return "%d core %s" % (os.cpu_count() or 0,
++                               platform.processor() or "?")
+     data = _try_read_file('/proc/cpuinfo', maxsize=1024*1024)
+     if data is None:
+         return "?"
+@@ -146,6 +178,9 @@ def get_device_info():
+     return data.rstrip(' \0').strip()
+ 
+ def get_linux_version():
++    if IS_WINDOWS:
++        import platform
++        return platform.platform()
+     data = _try_read_file('/proc/version')
+     if data is None:
+         return "?"
+diff --git a/klippy/webhooks.py b/klippy/webhooks.py
+index 97d17cd2..de397d22 100644
+--- a/klippy/webhooks.py
++++ b/klippy/webhooks.py
+@@ -38,6 +38,20 @@ else:
+ 
+ REQUEST_LOG_SIZE = 20
+ 
++# Windows has no unix domain sockets in Python - the api server listens
++# on TCP instead ("host:port" or just "port", default host 127.0.0.1).
++# Winsock also reports some socket errors with its own errno values.
++IS_WINDOWS = (os.name == 'nt')
++EAGAIN_ERRNOS = [errno.EAGAIN, errno.EWOULDBLOCK] + [
++    getattr(errno, n) for n in ['WSAEWOULDBLOCK'] if hasattr(errno, n)]
++CLOSED_ERRNOS = [errno.EBADF] + [
++    getattr(errno, n) for n in ['WSAECONNRESET', 'WSAECONNABORTED',
++                                'WSAENOTSOCK'] if hasattr(errno, n)]
++
++def parse_tcp_address(server_address):
++    host, sep, port = server_address.rpartition(':')
++    return (host or '127.0.0.1', int(port))
++
+ class WebRequestError(gcode.CommandError):
+     def __init__(self, message,):
+         Exception.__init__(self, message)
+@@ -126,11 +140,22 @@ class ServerSocket:
+         if not server_address or is_fileinput:
+             # Do not enable server
+             return
+-        self._remove_socket_file(server_address)
+-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+-        self.sock.setblocking(0)
+-        self.sock.bind(server_address)
+-        self.sock.listen(1)
++        if IS_WINDOWS:
++            tcp_address = parse_tcp_address(server_address)
++            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++            self.sock.setsockopt(socket.SOL_SOCKET,
++                                 socket.SO_EXCLUSIVEADDRUSE, 1)
++            self.sock.setblocking(0)
++            self.sock.bind(tcp_address)
++            self.sock.listen(4)
++            logging.info("webhooks: API server listening on %s:%d"
++                         % tcp_address)
++        else:
++            self._remove_socket_file(server_address)
++            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++            self.sock.setblocking(0)
++            self.sock.bind(server_address)
++            self.sock.listen(1)
+         self.fd_handle = self.reactor.register_fd(
+             self.sock.fileno(), self._handle_accept)
+         printer.register_event_handler(
+@@ -144,6 +169,8 @@ class ServerSocket:
+         except socket.error:
+             return
+         sock.setblocking(0)
++        if IS_WINDOWS:
++            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+         client = ClientConnection(self, sock)
+         self.clients[client.uid] = client
+ 
+@@ -240,7 +267,7 @@ class ClientConnection:
+         except socket.error as e:
+             # If bad file descriptor allow connection to be
+             # closed by the data check
+-            if e.errno == errno.EBADF:
++            if e.errno in CLOSED_ERRNOS:
+                 data = b""
+             else:
+                 return
+@@ -297,7 +324,7 @@ class ClientConnection:
+         try:
+             sent = self.sock.send(self.send_buffer)
+         except socket.error as e:
+-            if e.errno not in [errno.EAGAIN, errno.EWOULDBLOCK]:
++            if e.errno not in EAGAIN_ERRNOS:
+                 logging.info("webhooks: socket write error %d" % (self.uid,))
+                 self.close()
+                 return
+@@ -372,8 +399,8 @@ class WebHooks:
+                     'klipper_path': klipper_path,
+                     'python_path': sys.executable,
+                     'process_id': os.getpid(),
+-                    'user_id': os.getuid(),
+-                    'group_id': os.getgid()}
++                    'user_id': os.getuid() if not IS_WINDOWS else 0,
++                    'group_id': os.getgid() if not IS_WINDOWS else 0}
+         start_args = self.printer.get_start_args()
+         for sa in ['log_file', 'config_file', 'software_version', 'cpu_info']:
+             response[sa] = start_args.get(sa)
+diff --git a/klippy/wincompat.py b/klippy/wincompat.py
+new file mode 100644
+index 00000000..e517ff7d
+--- /dev/null
++++ b/klippy/wincompat.py
+@@ -0,0 +1,188 @@
++# Windows: use printer.cfg files written for Klipper on Linux without edits
++#
++# Copyright (C) 2026  The Klipper for Windows contributors
++#
++# This file may be distributed under the terms of the GNU GPLv3 license.
++#
++# The config file itself is never changed, so the same printer.cfg keeps
++# working on Linux.  At load time on Windows:
++#  - Linux paths (/home/<user>/printer_data/..., ~/klipper_config, ...)
++#    point to the printer_data folder of this installation
++#  - a missing [include mainsail.cfg] / client.cfg / fluidd.cfg uses the
++#    client macros shipped with this package, other missing includes are
++#    skipped with a warning
++#  - Linux-only parts are skipped with a warning: a Linux host MCU
++#    ([mcu rpi], serial: /tmp/klipper_host_mcu) and everything on its pins,
++#    temperature_host sensors, a resonance_tester that uses a skipped
++#    accelerometer
++#  - restart_method: rpi_usb (Raspberry Pi USB power cycle) -> command
++#  - Linux serial port names are matched to COM ports (see find_port())
++import os, re, logging
++
++KLIPPY_DIR = os.path.dirname(os.path.abspath(__file__))
++CLIENT_CFG_DIR = os.path.normpath(os.path.join(KLIPPY_DIR, '..', '..',
++                                               'fluidd-config'))
++CLIENT_INCLUDES = {'mainsail.cfg': 'client.cfg', 'client.cfg': 'client.cfg',
++                   'fluidd.cfg': 'fluidd.cfg'}
++
++LINUX_PATH_RE = re.compile(
++    r'^(?:/home/[^/\s]+|/root|~)/(printer_data|klipper_config|gcode_files)'
++    r'(/\S*)?$')
++
++def map_linux_path(value):
++    # Returns the Windows path for a Linux style path, or None
++    v = value.strip()
++    m = LINUX_PATH_RE.match(v)
++    if m is None or (v.startswith('~/') and m.group(1) == 'printer_data'):
++        return None
++    base = os.path.expanduser(os.path.join('~', 'printer_data'))
++    sub = {'printer_data': '', 'klipper_config': 'config',
++           'gcode_files': 'gcodes'}[m.group(1)]
++    parts = [p for p in (m.group(2) or '').split('/') if p]
++    return os.path.normpath(os.path.join(base, sub, *parts))
++
++def missing_include(include_spec):
++    # Replacement file for a missing include (client macros) or None
++    name = os.path.basename(include_spec.replace('\\', '/')).lower()
++    fname = CLIENT_INCLUDES.get(name)
++    if fname is None:
++        return None
++    path = os.path.join(CLIENT_CFG_DIR, fname)
++    return path if os.path.isfile(path) else None
++
++def _mcu_name(section):
++    parts = section.split(None, 1)
++    return parts[1].strip() if len(parts) > 1 else 'mcu'
++
++def adapt_fileconfig(fileconfig):
++    # Adjust the parsed config for Windows; returns warning messages
++    warnings = []
++    remove = []
++    def drop(section, why):
++        if section not in remove:
++            remove.append(section)
++            logging.info("Windows: skipping [%s] (%s)", section, why)
++    # Linux paths
++    for section in fileconfig.sections():
++        for option in fileconfig.options(section):
++            value = fileconfig.get(section, option)
++            if '\n' in value.strip():
++                continue
++            path = map_linux_path(value)
++            if path is not None:
++                logging.info("Windows: [%s] %s: %s -> %s",
++                             section, option, value.strip(), path)
++                fileconfig.set(section, option, path)
++    # Linux host MCU and USB power cycle restart
++    host_mcus = []
++    for section in fileconfig.sections():
++        low = section.lower()
++        if low != 'mcu' and not low.startswith('mcu '):
++            continue
++        if fileconfig.has_option(section, 'restart_method'):
++            if fileconfig.get(section, 'restart_method').strip() == 'rpi_usb':
++                fileconfig.set(section, 'restart_method', 'command')
++        serial = ''
++        if fileconfig.has_option(section, 'serial'):
++            serial = fileconfig.get(section, 'serial').strip()
++        if serial.startswith('/tmp/') and low != 'mcu':
++            host_mcus.append(_mcu_name(section))
++            drop(section, "Linux host MCU")
++    # Everything that uses pins (or the bus) of a skipped MCU
++    if host_mcus:
++        names = '|'.join(re.escape(n) for n in host_mcus)
++        pin_re = re.compile(r'(?:^|[\s,!^~])(?:%s)\s*:' % (names,), re.I)
++        lnames = [n.lower() for n in host_mcus]
++        for section in fileconfig.sections():
++            low = section.lower()
++            if section in remove or low.startswith(('gcode_macro',
++                                                    'delayed_gcode', 'menu')):
++                continue
++            for option in fileconfig.options(section):
++                value = fileconfig.get(section, option)
++                if pin_re.search(value) or (
++                        (option.endswith('_mcu') or option == 'mcu')
++                        and value.strip().lower() in lnames):
++                    drop(section, "uses a skipped MCU")
++                    break
++    # Host temperature sensor reads /sys on Linux
++    for section in fileconfig.sections():
++        if (fileconfig.has_option(section, 'sensor_type')
++            and fileconfig.get(section, 'sensor_type').strip()
++                == 'temperature_host'):
++            drop(section, "temperature_host")
++    # resonance_tester with a skipped accelerometer
++    lremove = [s.lower() for s in remove]
++    if fileconfig.has_section('resonance_tester'):
++        for option in ['accel_chip', 'accel_chip_x', 'accel_chip_y']:
++            if not fileconfig.has_option('resonance_tester', option):
++                continue
++            chip = fileconfig.get('resonance_tester', option).strip().lower()
++            if chip in lremove:
++                drop('resonance_tester', "uses a skipped accelerometer")
++                break
++    for section in remove:
++        fileconfig.remove_section(section)
++    if remove:
++        warnings.append(
++            "Windows: skipped Linux-only config sections: %s"
++            % (", ".join("[%s]" % (s,) for s in remove),))
++    return warnings
++
++######################################################################
++# Serial ports
++######################################################################
++
++KLIPPER_USB_IDS = [(0x1d50, 0x614e)]
++USB_UART_VIDS = [0x1a86, 0x0403, 0x10c4, 0x067b]   # CH34x FTDI CP210x PL2303
++assigned_ports = {}
++
++def _describe(ports):
++    return ", ".join(["%s (%s, serial number %s)"
++                      % (p.device, p.description, p.serial_number)
++                      for p in ports]) or "none"
++
++def find_port(serialport, mcu_name, list_ports):
++    # Returns the COM port for a Linux style port name.  Raises ValueError
++    # with a description of the found ports when there is no single match.
++    #  /dev/serial/by-id/usb-..._<serial>-ifNN: USB serial number
++    #  any other /dev/... name, or a by-id name of another board: the only
++    #  Klipper USB device (or USB-UART adapter for ttyUSB) not used by
++    #  another MCU of this config
++    ports = list(list_ports())
++    name = serialport[len('/dev/'):]
++    if name.startswith('serial/by-id/'):
++        m = re.match(r"usb-(?:.*_)?([^_]+)-if[0-9a-fA-F]+(?:-port[0-9]+)?$",
++                     name[len('serial/by-id/'):])
++        if m is not None:
++            serial_id = m.group(1).upper()
++            for p in ports:
++                if (p.serial_number or "").upper() == serial_id:
++                    assigned_ports[mcu_name] = p.device
++                    return p.device
++    if name in ('ttyAMA0', 'ttyAMA1', 'serial0', 'serial1', 'ttyS0'):
++        raise ValueError("%s is a UART of the Raspberry Pi - on Windows the"
++                         " board must be connected by USB (ports found: %s)"
++                         % (serialport, _describe(ports)))
++    used = [d for n, d in assigned_ports.items() if n != mcu_name]
++    free = [p for p in ports if p.device not in used]
++    klipper = [p for p in free if (p.vid, p.pid) in KLIPPER_USB_IDS]
++    uarts = [p for p in free if p.vid in USB_UART_VIDS]
++    want_uart = name.startswith('ttyUSB') or (
++        name.startswith('serial/by-id/') and 'klipper' not in name.lower())
++    if want_uart:
++        cands = uarts or klipper
++    else:
++        cands = klipper or [p for p in free if p.vid is not None]
++    if len(cands) == 1:
++        assigned_ports[mcu_name] = cands[0].device
++        logging.info("Windows: using %s (%s) for %s", cands[0].device,
++                     cands[0].description, serialport)
++        return cands[0].device
++    if not cands:
++        raise ValueError("no USB board found for %s - is the printer"
++                         " connected and powered on? (ports found: %s)"
++                         % (serialport, _describe(ports)))
++    raise ValueError("several USB boards fit %s - set 'serial:' to"
++                     " /dev/serial/by-id/... of the board or COMx"
++                     " (ports found: %s)" % (serialport, _describe(cands)))
+diff --git a/scripts/build-windows-chelper.sh b/scripts/build-windows-chelper.sh
+new file mode 100755
+index 00000000..bf426e50
+--- /dev/null
++++ b/scripts/build-windows-chelper.sh
+@@ -0,0 +1,14 @@
++#!/bin/sh
++# Cross-compile klippy/chelper/c_helper.dll for 64-bit Windows using
++# MinGW-w64 (Debian/Ubuntu: apt install mingw-w64).  The same flags
++# work natively with MSYS2's mingw-w64-x86_64-gcc.
++set -e
++CC=${CC:-x86_64-w64-mingw32-gcc}
++cd "$(dirname "$0")/../klippy/chelper"
++SRCS=$(python3 -c "import re; s=open('__init__.py').read(); \
++print(' '.join(re.findall(r\"'([a-z_]+\.c)'\", \
++s.split('SOURCE_FILES = [')[1].split(']')[0])))")
++$CC -Wall -g -O2 -shared -static -D__USE_MINGW_ANSI_STDIO=1 \
++    -Wl,--export-all-symbols c_helper_win.def \
++    -o c_helper.dll $SRCS -lwinmm -lpthread
++echo "Built $(pwd)/c_helper.dll"
+diff --git a/scripts/gcode_console.py b/scripts/gcode_console.py
+new file mode 100644
+index 00000000..c8309aaf
+--- /dev/null
++++ b/scripts/gcode_console.py
+@@ -0,0 +1,150 @@
++#!/usr/bin/env python3
++# Simple G-Code console for the Klippy API server (TCP, used on Windows)
++#
++# Usage:
++#   python scripts/gcode_console.py                 (interactive)
++#   python scripts/gcode_console.py -c "G28" -c "M400"   (run and exit)
++#
++# This file may be distributed under the terms of the GNU GPLv3 license.
++import sys, socket, json, threading, optparse, time
++
++class KlippyConnection:
++    def __init__(self, address):
++        if address.startswith('/'):
++            # Unix domain socket (Linux klippy "-a /tmp/klippy_uds")
++            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++            self.sock.connect(address)
++        else:
++            host, sep, port = address.rpartition(':')
++            self.sock = socket.create_connection((host or '127.0.0.1',
++                                                  int(port)))
++            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++        self.lock = threading.Lock()
++        self.next_id = 1
++        self.pending = {}
++        self.output_cb = None
++        self.closed = threading.Event()
++        threading.Thread(target=self._reader, daemon=True).start()
++    def _reader(self):
++        data = b""
++        try:
++            while 1:
++                chunk = self.sock.recv(65536)
++                if not chunk:
++                    break
++                data += chunk
++                parts = data.split(b'\x03')
++                data = parts.pop()
++                for part in parts:
++                    self._handle(json.loads(part))
++        except OSError:
++            pass
++        self.closed.set()
++        with self.lock:
++            for ev, holder in self.pending.values():
++                holder.append({'error': {'message': 'Connection closed'}})
++                ev.set()
++    def _handle(self, msg):
++        if 'id' in msg:
++            with self.lock:
++                req = self.pending.pop(msg['id'], None)
++            if req is not None:
++                ev, holder = req
++                holder.append(msg)
++                ev.set()
++            return
++        params = msg.get('params', {})
++        if msg.get('key') == 'gcode_output' or 'response' in params:
++            if self.output_cb is not None:
++                self.output_cb(params.get('response', ''))
++    def request(self, method, params=None, timeout=None):
++        ev = threading.Event()
++        holder = []
++        with self.lock:
++            req_id = self.next_id
++            self.next_id += 1
++            self.pending[req_id] = (ev, holder)
++        msg = {'id': req_id, 'method': method, 'params': params or {}}
++        self.sock.sendall(json.dumps(msg).encode() + b'\x03')
++        if not ev.wait(timeout):
++            with self.lock:
++                self.pending.pop(req_id, None)
++            raise TimeoutError("No response to %s" % (method,))
++        resp = holder[0]
++        if 'error' in resp:
++            raise RuntimeError(resp['error'].get('message', resp['error']))
++        return resp.get('result')
++
++def print_output(line):
++    sys.stdout.write("%s\n" % (line,))
++    sys.stdout.flush()
++
++def main():
++    opts = optparse.OptionParser("%prog [options]")
++    opts.add_option("-a", "--address", default="127.0.0.1:7126",
++                    help="klippy API server: host:port or unix socket path"
++                    " (default %default)")
++    opts.add_option("-c", "--command", action="append", default=[],
++                    help="G-Code to run (can be repeated); exit afterwards")
++    opts.add_option("-w", "--wait-ready", type="float", default=0.,
++                    help="seconds to wait for the printer to become ready")
++    options, args = opts.parse_args()
++    deadline = time.time() + max(options.wait_ready, 5.)
++    while 1:
++        try:
++            conn = KlippyConnection(options.address)
++            break
++        except OSError as e:
++            if time.time() > deadline:
++                sys.stderr.write("Unable to connect to %s: %s\n"
++                                 % (options.address, e))
++                sys.exit(1)
++            time.sleep(0.5)
++    conn.output_cb = print_output
++    conn.request('gcode/subscribe_output',
++                 {'response_template': {'key': 'gcode_output'}})
++    while 1:
++        info = conn.request('info', {'client_info': {'program':
++                                                     'gcode_console'}})
++        if info['state'] != 'startup' or time.time() > deadline:
++            break
++        time.sleep(0.5)
++    sys.stderr.write("Klipper state: %s\n%s\n" % (
++        info['state'], info['state_message'].strip()))
++    if options.command:
++        rc = 0
++        for cmd in options.command:
++            sys.stderr.write("> %s\n" % (cmd,))
++            try:
++                conn.request('gcode/script', {'script': cmd})
++            except RuntimeError as e:
++                sys.stderr.write("!! %s\n" % (e,))
++                rc = 1
++                break
++        time.sleep(0.2)
++        sys.exit(rc)
++    sys.stderr.write("Type G-Code commands (M112 = emergency stop,"
++                     " 'exit' to quit)\n")
++    def run_script(line):
++        try:
++            conn.request('gcode/script', {'script': line})
++        except (RuntimeError, OSError) as e:
++            sys.stderr.write("!! %s\n" % (e,))
++    while not conn.closed.is_set():
++        try:
++            line = input().strip()
++        except (EOFError, KeyboardInterrupt):
++            break
++        if not line:
++            continue
++        if line.lower() in ('exit', 'quit'):
++            break
++        if line.upper().split()[0] == 'M112':
++            # Bypass the G-Code queue so the stop happens immediately
++            conn.request('emergency_stop')
++            continue
++        # Don't block the prompt while a long command (eg, G28) runs
++        threading.Thread(target=run_script, args=(line,), daemon=True).start()
++
++if __name__ == '__main__':
++    main()
+diff --git a/scripts/klippy-requirements-windows.txt b/scripts/klippy-requirements-windows.txt
+new file mode 100644
+index 00000000..9aeec689
+--- /dev/null
++++ b/scripts/klippy-requirements-windows.txt
+@@ -0,0 +1,18 @@
++# Python packages for running the Klipper host software (Klippy) on
++# Windows.  Tested with 64-bit Python 3.13 and 3.15 (3.12 to 3.15 have
++# wheels for all of these).  Install with:
++#   python -m pip install -r scripts\klippy-requirements-windows.txt
++#
++# (CAN bus is not supported on Windows, so python-can is not needed.)
++
++# greenlet is used by the reactor.py code
++greenlet==3.5.6
++# cffi is used by "chelper" code and by greenlet
++cffi==2.1.1
++# Jinja2 is used by gcode_macro.py
++Jinja2==3.1.6
++MarkupSafe==3.0.4
++# pyserial is used by serialhdl.py (for USB and UART mcu connections)
++pyserial==3.5
++# msgspec is an optional dependency of webhooks.py
++msgspec==0.19.0 ; python_version < '3.14'

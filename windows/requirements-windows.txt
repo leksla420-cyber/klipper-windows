@@ -1,0 +1,12 @@
+# Python packages for Klipper + Moonraker on Windows (64-bit Python
+# 3.12 - 3.15).  Installed by install_and_start.bat into the .venv folder.
+-r ../klipper/scripts/klippy-requirements-windows.txt
+
+# Moonraker (versions as in moonraker/scripts/moonraker-requirements.txt;
+# Linux-only packages are not needed on Windows)
+tornado==6.5.8
+pillow==12.3.0
+distro==1.9.0
+importlib_metadata==9.0.0
+# PyNaCl instead of libnacl (libnacl needs libsodium.dll)
+pynacl==1.6.2
