@@ -12,6 +12,10 @@
   the print progress and notifies about finished prints, shutdowns and the
   printer coming back.
 - No "a print is running" question when Klipper is already in shutdown.
+- FIRMWARE_RESTART no longer hangs Klipper when the board is not answering
+  (it stayed in "Startup" until a full restart).
+- When Windows reports the board as not functioning (error 31), Klipper
+  says to replug the USB cable and reconnects by itself after that.
 - Windows 8.1:
   - Fluidd works in the last browsers for Windows 7/8.1 (Chromium 109,
     Firefox ESR 115): small polyfills added to Fluidd.
@@ -36,6 +40,10 @@
   «выключать при закрытии окна Fluidd». Значок показывает процент печати
   и уведомляет о конце печати, аварийной остановке и возвращении принтера.
 - Нет вопроса «идёт печать», если Klipper уже в аварийной остановке.
+- «Перезапустить прошивку» больше не вешает Klipper, когда плата не
+  отвечает (он оставался в «Startup» до полного перезапуска).
+- Если Windows пишет, что плата «не работает» (ошибка 31), Klipper просит
+  переподключить USB-кабель и после этого подключается сам.
 - Windows 8.1:
   - Fluidd работает в последних браузерах для Windows 7/8.1 (Chromium 109,
     Firefox ESR 115): в Fluidd добавлены недостающие функции.
